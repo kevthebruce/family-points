@@ -14,13 +14,16 @@ const APP_URL = "https://kevthebruce.github.io/family-points/";
 const SECRET = Deno.env.get("NOTIFY_SECRET") ?? "";
 webpush.setVapidDetails(APP_URL, Deno.env.get("VAPID_PUBLIC_KEY") ?? "", Deno.env.get("VAPID_PRIVATE_KEY") ?? "");
 
+// Admin key: newer projects provide a JSON list of secret keys; older ones a single service_role key.
 function serviceKey(): string {
   try {
     const keys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") ?? "{}");
-    if (keys.default) return keys.default;
+    const first = keys.default ?? Object.values(keys)[0];
+    if (typeof first === "string" && first) return first;
   } catch (_) { /* fall through to the legacy key */ }
   return Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 }
+console.log("notify: admin key found:", serviceKey() ? "yes" : "NO", "| vapid keys:", Deno.env.get("VAPID_PUBLIC_KEY") && Deno.env.get("VAPID_PRIVATE_KEY") ? "yes" : "NO");
 const db = createClient(Deno.env.get("SUPABASE_URL") ?? "", serviceKey(), { auth: { persistSession: false } });
 
 /* ---------- UK time helpers ---------- */
@@ -62,18 +65,25 @@ async function profiles(): Promise<Profile[]> {
 }
 
 async function send(userIds: string[], title: string, body: string, view = "home") {
-  if (!userIds.length) return;
-  const { data: subs } = await db.from("push_subscriptions").select("*").in("user_id", userIds);
+  const results: string[] = [];
+  if (!userIds.length) return results;
+  const { data: subs, error } = await db.from("push_subscriptions").select("*").in("user_id", userIds);
+  if (error) { console.error("could not read push_subscriptions:", error.message); return [`read error: ${error.message}`]; }
+  console.log(`"${title}": ${subs?.length ?? 0} phone(s) for ${userIds.length} person/people`);
   const payload = JSON.stringify({ title, body, url: APP_URL + "#" + view });
   await Promise.all((subs ?? []).map(async (s) => {
     try {
-      await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, { TTL: 86400, urgency: "high" });
+      const r = await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, { TTL: 86400, urgency: "high" });
+      console.log("push sent, status", r.statusCode);
+      results.push(`sent ${r.statusCode}`);
     } catch (err) {
-      const code = (err as { statusCode?: number }).statusCode;
-      if (code === 404 || code === 410) await db.from("push_subscriptions").delete().eq("id", s.id); // phone unsubscribed
-      else console.error("push failed", code, String(err));
+      const e = err as { statusCode?: number; body?: string };
+      if (e.statusCode === 404 || e.statusCode === 410) await db.from("push_subscriptions").delete().eq("id", s.id); // phone unsubscribed
+      console.error("push failed", e.statusCode, e.body ?? String(err));
+      results.push(`failed ${e.statusCode ?? ""} ${e.body ?? String(err)}`.trim());
     }
   }));
+  return results;
 }
 
 /* ---------- rules (mirror the app) ---------- */
@@ -177,7 +187,10 @@ Deno.serve(async (req) => {
   try {
     const body = await req.json();
     if (body.action === "tick") await tick();
-    else if (body.action === "test") await send([body.user_id], "Test notification", "Notifications are working 🎉");
+    else if (body.action === "test") {
+      const results = await send([body.user_id], "Test notification", "Notifications are working 🎉");
+      return new Response(JSON.stringify({ adminKey: serviceKey() ? "found" : "missing", results }), { headers: { "Content-Type": "application/json" } });
+    }
     else await onChange(body.table, body.op, body.record, body.old);
     return new Response("ok");
   } catch (err) {
