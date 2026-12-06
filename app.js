@@ -245,7 +245,7 @@ function renderLogin() {
 function header(title) {
   return `<header class="top">
     <div>${state.view !== 'home' ? '<button class="link" id="back">‹ Back</button>' : ''}<h1>${esc(title)}</h1></div>
-    <div class="center"><div class="who">${esc(state.me.name)}</div><button class="link" id="refresh">Refresh</button></div>
+    <div class="center"><div class="who">${esc(state.me.name)}</div><button class="link" id="refresh">Refresh</button> · <button class="link" id="about">How it works</button></div>
   </header>`;
 }
 
@@ -253,7 +253,18 @@ function wireHeader() {
   const back = $('#back');
   if (back) back.onclick = () => { state.view = 'home'; render(); };
   $('#refresh').onclick = () => loadAll().then(() => toast('Up to date'));
+  const about = $('#about');
+  if (about) about.onclick = () => { state.view = 'about'; render(); };
 }
+
+function renderAbout() {
+  $('#app').innerHTML = `${header('How it works')}<div class="card intro">${window.INTRO_HTML || ''}</div>
+    <div class="actions" style="grid-template-columns:1fr"><button id="got-it">Got it</button></div>`;
+  wireHeader();
+  $('#got-it').onclick = () => { state.view = 'home'; render(); };
+}
+
+function introKey() { return 'fp_intro_seen_' + (state.me ? state.me.id : ''); }
 
 function childCard(child, { tappable, hideMoney = false }) {
   const pts = pointsThisWeek(child.id).length;
@@ -272,7 +283,7 @@ function childCard(child, { tappable, hideMoney = false }) {
   </div>`;
 }
 
-function eventLine(e, { showChild }) {
+function eventLine(e, { showChild, undo = false }) {
   const who = showChild ? `<strong>${esc(nameOf(e.child_id))}</strong> · ` : '';
   let tag = '';
   let text = '';
@@ -294,7 +305,8 @@ function eventLine(e, { showChild }) {
   }
   const photo = e.photo_path ? ` <button class="link" data-photo="${esc(e.photo_path)}">📷 Photo</button>` : '';
   const by = e.created_by !== e.child_id ? ` · from ${esc(nameOf(e.created_by))}` : '';
-  return `<div class="item">${who}${tag}${esc(text)}${photo}<div class="when">${esc(fmtWhen(e.created_at))}${by}</div></div>`;
+  const undoBtn = undo ? ` · <button class="link" data-undo="${e.id}">Undo</button>` : '';
+  return `<div class="item">${who}${tag}${esc(text)}${photo}<div class="when">${esc(fmtWhen(e.created_at))}${by}${undoBtn}</div></div>`;
 }
 
 function wirePhotos(root = document) {
@@ -312,6 +324,10 @@ function leaderboard() {
 }
 
 function render() {
+  try {
+    if (state.me && !localStorage.getItem(introKey())) { localStorage.setItem(introKey(), '1'); state.view = 'about'; }
+  } catch (e) { /* storage unavailable: skip first-run intro */ }
+  if (state.view === 'about') return renderAbout();
   if (state.view === 'child' && isParent()) return renderChild();
   if (state.view === 'review' && isParent()) return renderReview();
   return isParent() ? renderParentHome() : renderChildHome();
@@ -354,9 +370,26 @@ function renderChild() {
       <button class="secondary" id="a-choice" ${ch.banked ? '' : 'disabled'}>Use a choice</button>
     </div>
     <h2>History</h2>
-    <div class="card feed">${history.map((e) => eventLine(e, { showChild: false })).join('') || '<p class="muted">Nothing yet.</p>'}</div>`;
+    <div class="card feed">${history.map((e) => eventLine(e, { showChild: false, undo: true })).join('') || '<p class="muted">Nothing yet.</p>'}</div>`;
   wireHeader();
   wirePhotos();
+  document.querySelectorAll('[data-undo]').forEach((b) => {
+    b.onclick = () => {
+      const ev = state.events.find((x) => String(x.id) === b.dataset.undo);
+      openModal(`<h3>Undo this?</h3><p>${esc(ev?.note || ev?.category || ev?.kind || '')}</p>
+        <p class="muted">It will be removed completely, as if it never happened.</p>
+        <div class="foot"><button class="secondary" id="no">Keep it</button><button class="bad" id="yes">Remove</button></div>`);
+      $('#no').onclick = closeModal;
+      $('#yes').onclick = async () => {
+        $('#yes').disabled = true;
+        const { error } = await sb.from('events').delete().eq('id', ev.id);
+        closeModal();
+        if (error) return toast('Could not remove: ' + error.message);
+        await loadAll();
+        toast('Removed');
+      };
+    };
+  });
   $('#a-point').onclick = () => pointForm(child);
   $('#a-shout').onclick = () => shoutForm(child);
   $('#a-money').onclick = () => moneyForm(child);

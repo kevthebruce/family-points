@@ -113,3 +113,9 @@ textarea { min-height: 80px; resize: vertical; }
 .center { text-align: center; }
 .login { margin-top: 18vh; }
 .login h1 { text-align: center; }
+
+.intro h2 { margin: 18px 0 6px; font-size: 16px; }
+.intro h2:first-child { margin-top: 0; }
+.intro p, .intro li { font-size: 15px; }
+.intro ul { padding-left: 20px; margin: 6px 0; }
+.intro li { margin: 4px 0; }
