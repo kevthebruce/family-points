@@ -21,9 +21,22 @@ so there's less nagging and less arguing about what's fair.</p>
   <li>The week runs Sunday to Sunday. Points start again from zero every Sunday.</li>
 </ul>
 
-<h2>Three points in a week</h2>
-<p>If you get <strong>3 points in one week</strong>, your phone goes into <strong>lockdown for 5 days</strong>.
+<h2>Five points in a week (for now)</h2>
+<p>While we all get used to the app, the limit is <strong>5 points in a week</strong>. This is a trial: after a few weeks it will drop to <strong>3</strong>, and we'll tell you before it changes.</p>
+<p>If you reach the limit, your phone goes into <strong>lockdown for 5 days</strong>.
 You keep your phone and you can still call and text Mum and Dad, but everything else is switched off until the 5 days are up.</p>
+
+<h2>The stairs</h2>
+<p>The stairs need to be clear every day. Your stuff is your responsibility: if something of yours is left on the stairs, that's a point. If you see your things there, take them up.</p>
+
+<h2>"Who did this?"</h2>
+<p>Sometimes there's a mess and we don't know whose it is. Mum or Dad will send a photo to all three of you asking who did it.
+Answer <strong>It was me</strong> or <strong>Not me</strong> in the app before the time is up. Only Mum and Dad see your answer.</p>
+<ul>
+  <li>Owning up counts. Telling the truth means we'll go easier on you.</li>
+  <li>If nobody owns up in time, all three of you get a point.</li>
+  <li>Not answering in time counts as "Not me".</li>
+</ul>
 
 <h2>Sunday room check</h2>
 <p>Your room is your space, so we won't nag you about it during the week. But once a week it needs to be decent:</p>

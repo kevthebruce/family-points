@@ -1,13 +1,13 @@
 /* Family Points app — plain JavaScript, no build step. */
 
-const CATEGORIES = ['Left mess out', 'Not ready on time', 'Chore not done', 'Attitude', 'Room inspection failed'];
-const POINT_LIMIT = 3;
+const CATEGORIES = ['Left mess out', 'Stuff left on stairs', 'Not ready on time', 'Chore not done', 'Attitude', 'Room inspection failed'];
+const POINT_LIMIT = 5; // trial limit while everyone gets used to the app; planned to drop to 3
 const LOCKDOWN_DAYS = 5;
 const ROOM_DEADLINE = { day: 0, hour: 15, minute: 30 }; // Sunday 3:30pm
 const DAY = 24 * 60 * 60 * 1000;
 const EMAIL_DOMAIN = (window.APP_CONFIG && window.APP_CONFIG.emailDomain) || '@example.com';
 
-const state = { me: null, profiles: [], events: [], view: 'home', childId: null };
+const state = { me: null, profiles: [], events: [], cases: [], answers: [], view: 'home', childId: null, caseId: null, recordsChild: 'all' };
 let sb = null;
 
 /* ---------- small helpers ---------- */
@@ -18,6 +18,7 @@ const money = (n) => (n < 0 ? '-£' : '£') + Math.abs(n).toFixed(2);
 const nameOf = (id) => state.profiles.find((p) => p.id === id)?.name || 'Someone';
 const children = () => state.profiles.filter((p) => p.role === 'child').sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
 const isParent = () => state.me?.role === 'parent';
+const live = (e) => e.status !== 'cancelled'; // cancelled items stay in the records but don't count
 
 function weekStart(date = new Date()) {
   const d = new Date(date);
@@ -56,7 +57,7 @@ function closeModal() { $('#modal').classList.add('hidden'); $('#modal').innerHT
 /* ---------- the rules, worked out from the event history ---------- */
 
 function pointsFor(childId) {
-  return state.events.filter((e) => e.kind === 'point' && e.child_id === childId);
+  return state.events.filter((e) => e.kind === 'point' && e.child_id === childId && live(e));
 }
 
 function pointsThisWeek(childId) {
@@ -91,7 +92,7 @@ function lockdownFor(childId) {
 
 function balanceFor(childId) {
   return state.events
-    .filter((e) => e.child_id === childId && (e.kind === 'money' || (e.kind === 'chore' && e.status === 'approved')))
+    .filter((e) => e.child_id === childId && ((e.kind === 'money' && live(e)) || (e.kind === 'chore' && e.status === 'approved')))
     .reduce((sum, e) => sum + Number(e.amount || 0), 0);
 }
 
@@ -112,14 +113,14 @@ function choicesFor(child) {
     if (!points.some((t) => t >= a && t < b)) earned += 1;
     w.setDate(w.getDate() + 7);
   }
-  const spent = state.events.filter((e) => e.kind === 'choice_spent' && e.child_id === child.id).length;
+  const spent = state.events.filter((e) => e.kind === 'choice_spent' && e.child_id === child.id && live(e)).length;
   return { earned, spent, banked: Math.max(0, earned - spent) };
 }
 
 function roomStatusThisWeek(childId) {
   const start = weekStart();
   return state.events
-    .filter((e) => e.kind === 'room' && e.child_id === childId && new Date(e.created_at) >= start)
+    .filter((e) => e.kind === 'room' && e.child_id === childId && live(e) && new Date(e.created_at) >= start)
     .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0] || null;
 }
 
@@ -157,6 +158,13 @@ async function loadAll() {
   }
   state.profiles = p.data;
   state.events = e.data;
+  // "Who did this?" tables: tolerate them not existing yet (before the update SQL is run).
+  const [c, a] = await Promise.all([
+    sb.from('cases').select('*').order('created_at', { ascending: false }).limit(500),
+    sb.from('case_answers').select('*'),
+  ]);
+  state.cases = c.error ? [] : c.data;
+  state.answers = a.error ? [] : a.data;
   state.me = state.profiles.find((x) => x.id === user.id) || null;
   if (!state.me) {
     $('#app').innerHTML = `<div class="card">This login isn't linked to a family member yet. Run the link-logins SQL in Supabase, then reopen the app.
@@ -251,18 +259,20 @@ function header(title) {
 
 function wireHeader() {
   const back = $('#back');
-  if (back) back.onclick = () => { state.view = 'home'; render(); };
+  if (back) back.onclick = () => go('home');
   $('#refresh').onclick = () => loadAll().then(() => toast('Up to date'));
   const about = $('#about');
-  if (about) about.onclick = () => { state.view = 'about'; render(); };
+  if (about) about.onclick = () => go('about');
 }
 
 function renderAbout() {
   $('#app').innerHTML = `${header('How it works')}<div class="card intro">${window.INTRO_HTML || ''}</div>
     <div class="actions" style="grid-template-columns:1fr"><button id="got-it">Got it</button></div>`;
   wireHeader();
-  $('#got-it').onclick = () => { state.view = 'home'; render(); };
+  $('#got-it').onclick = () => go('home');
 }
+
+function go(view, extra = {}) { Object.assign(state, extra, { view }); render(); window.scrollTo(0, 0); }
 
 function introKey() { return 'fp_intro_seen_' + (state.me ? state.me.id : ''); }
 
@@ -305,8 +315,10 @@ function eventLine(e, { showChild, undo = false }) {
   }
   const photo = e.photo_path ? ` <button class="link" data-photo="${esc(e.photo_path)}">📷 Photo</button>` : '';
   const by = e.created_by !== e.child_id ? ` · from ${esc(nameOf(e.created_by))}` : '';
-  const undoBtn = undo ? ` · <button class="link" data-undo="${e.id}">Undo</button>` : '';
-  return `<div class="item">${who}${tag}${esc(text)}${photo}<div class="when">${esc(fmtWhen(e.created_at))}${by}${undoBtn}</div></div>`;
+  const cancelled = e.status === 'cancelled';
+  if (cancelled) tag = '<span class="tag neutral">Cancelled</span>' + tag;
+  const undoBtn = undo && !cancelled ? ` · <button class="link" data-undo="${e.id}">Cancel</button>` : '';
+  return `<div class="item ${cancelled ? 'cancelled' : ''}">${who}${tag}${esc(text)}${photo}<div class="when">${esc(fmtWhen(e.created_at))}${by}${undoBtn}</div></div>`;
 }
 
 function wirePhotos(root = document) {
@@ -330,6 +342,8 @@ function render() {
   if (state.view === 'about') return renderAbout();
   if (state.view === 'child' && isParent()) return renderChild();
   if (state.view === 'review' && isParent()) return renderReview();
+  if (state.view === 'records' && isParent()) return renderRecords();
+  if (state.view === 'case' && isParent()) return renderCase();
   return isParent() ? renderParentHome() : renderChildHome();
 }
 
@@ -340,8 +354,14 @@ function renderParentHome() {
     ? `<div class="card tap" id="go-review"><div class="row"><span class="name">To check</span><span>›</span></div>
        <div class="meta">${pending ? `<span>${pending} photo${pending === 1 ? '' : 's'} waiting</span>` : ''}${missing.length ? `<span>No room photo: ${esc(missing.map((c) => c.name).join(', '))}</span>` : ''}</div></div>`
     : '';
+  const open = state.cases.filter((c) => c.status === 'open');
   $('#app').innerHTML = `${header('Family Points')}
     ${reviewBanner}
+    <div class="actions">
+      <button class="secondary" id="go-who">❓ Who did this?</button>
+      <button class="secondary" id="go-records">📊 Records</button>
+    </div>
+    ${open.length ? `<h2>Who did this? (open)</h2>${open.map(caseCard).join('')}` : ''}
     <h2>This week</h2>
     ${children().map((c) => childCard(c, { tappable: true })).join('') || '<div class="card muted">No girls set up yet.</div>'}
     ${leaderboard()}
@@ -350,9 +370,12 @@ function renderParentHome() {
     <div class="center"><button class="link" id="out">Sign out</button></div>`;
   wireHeader();
   wirePhotos();
-  document.querySelectorAll('[data-child]').forEach((el) => { el.onclick = () => { state.view = 'child'; state.childId = el.dataset.child; render(); }; });
+  document.querySelectorAll('[data-child]').forEach((el) => { el.onclick = () => go('child', { childId: el.dataset.child }); });
   const gr = $('#go-review');
-  if (gr) gr.onclick = () => { state.view = 'review'; render(); };
+  if (gr) gr.onclick = () => go('review');
+  $('#go-who').onclick = () => caseForm();
+  $('#go-records').onclick = () => go('records');
+  document.querySelectorAll('[data-case]').forEach((el) => { el.onclick = () => go('case', { caseId: el.dataset.case }); });
   $('#out').onclick = signOut;
 }
 
@@ -376,17 +399,17 @@ function renderChild() {
   document.querySelectorAll('[data-undo]').forEach((b) => {
     b.onclick = () => {
       const ev = state.events.find((x) => String(x.id) === b.dataset.undo);
-      openModal(`<h3>Undo this?</h3><p>${esc(ev?.note || ev?.category || ev?.kind || '')}</p>
-        <p class="muted">It will be removed completely, as if it never happened.</p>
-        <div class="foot"><button class="secondary" id="no">Keep it</button><button class="bad" id="yes">Remove</button></div>`);
+      openModal(`<h3>Cancel this?</h3><p>${esc(ev?.note || ev?.category || ev?.kind || '')}</p>
+        <p class="muted">It will stop counting, but stays in the records marked as cancelled.</p>
+        <div class="foot"><button class="secondary" id="no">Keep it</button><button class="bad" id="yes">Cancel it</button></div>`);
       $('#no').onclick = closeModal;
       $('#yes').onclick = async () => {
         $('#yes').disabled = true;
-        const { error } = await sb.from('events').delete().eq('id', ev.id);
+        const { error } = await sb.from('events').update({ status: 'cancelled', reviewed_by: state.me.id, reviewed_at: new Date().toISOString() }).eq('id', ev.id);
         closeModal();
-        if (error) return toast('Could not remove: ' + error.message);
+        if (error) return toast('Could not cancel: ' + error.message);
         await loadAll();
-        toast('Removed');
+        toast('Cancelled');
       };
     };
   });
@@ -404,7 +427,22 @@ function renderChildHome() {
   const roomNote = room
     ? (room.status === 'pending' ? 'Room photo sent. Waiting for Mum or Dad.' : room.status === 'passed' ? 'Room passed this week ✓' : 'Room failed this week.')
     : 'Room photo due Sunday by 3:30pm.';
+  const now = new Date();
+  const myAnswer = (c) => state.answers.find((a) => String(a.case_id) === String(c.id) && a.child_id === me.id);
+  const toAnswer = state.cases.filter((c) => c.status === 'open' && (new Date(c.deadline) > now || myAnswer(c)));
   $('#app').innerHTML = `${header('Hi ' + me.name)}
+    ${toAnswer.map((c) => {
+      const mine = myAnswer(c);
+      return `<div class="card who">
+        <div class="row"><span class="name">❓ Who did this?</span><span class="muted">${mine ? 'Answer sent' : 'Answer by ' + esc(fmtTime(c.deadline))}</span></div>
+        ${c.note ? `<p>${esc(c.note)}</p>` : ''}
+        ${c.photo_path ? `<button class="link" data-photo="${esc(c.photo_path)}">📷 See the photo</button>` : ''}
+        ${mine
+          ? `<p class="muted">You said: <strong>${mine.answer === 'me' ? 'It was me' : 'Not me'}</strong>. Only Mum and Dad can see this.</p>`
+          : `<div class="actions"><button class="good" data-ans="me" data-c="${c.id}">It was me</button><button class="secondary" data-ans="not_me" data-c="${c.id}">Not me</button></div>
+             <p class="muted">Owning up counts. Only Mum and Dad see your answer.</p>`}
+      </div>`;
+    }).join('')}
     ${childCard(me, { tappable: false })}
     <div class="actions">
       <button class="good" id="c-chore">📷 Chore done</button>
@@ -418,6 +456,13 @@ function renderChildHome() {
     <div class="center"><button class="link" id="out">Sign out</button></div>`;
   wireHeader();
   wirePhotos();
+  document.querySelectorAll('[data-ans]').forEach((b) => {
+    b.onclick = () => guard(b, async () => {
+      const { error } = await sb.from('case_answers').insert({ case_id: Number(b.dataset.c), child_id: me.id, answer: b.dataset.ans });
+      if (error) throw error;
+      toast('Answer sent');
+    });
+  });
   $('#c-chore').onclick = () => submitPhotoForm('chore');
   $('#c-room').onclick = () => submitPhotoForm('room');
   $('#out').onclick = signOut;
@@ -485,6 +530,234 @@ async function guard(button, fn) {
     toast('Something went wrong: ' + (err.message || err));
     button.disabled = false;
   }
+}
+
+/* ---------- Who did this? ---------- */
+
+const fmtTime = (iso) => {
+  const d = new Date(iso);
+  const t = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === new Date().toDateString() ? t : d.toLocaleDateString('en-GB', { weekday: 'short' }) + ' ' + t;
+};
+
+function caseAnswers(c) {
+  return children().map((k) => {
+    const a = state.answers.find((x) => String(x.case_id) === String(c.id) && x.child_id === k.id);
+    return { child: k, answer: a ? a.answer : null };
+  });
+}
+
+function caseCard(c) {
+  const closed = new Date(c.deadline) <= new Date();
+  const summary = caseAnswers(c).map(({ child, answer }) =>
+    `<span>${esc(child.name)}: ${answer === 'me' ? '<strong>It was me</strong>' : answer === 'not_me' ? 'Not me' : 'no answer'}</span>`).join('');
+  return `<div class="card tap" data-case="${c.id}">
+    <div class="row"><span class="name">${esc(c.note || 'Who did this?')}</span><span class="muted">${closed ? 'Time up' : 'Until ' + esc(fmtTime(c.deadline))}</span></div>
+    <div class="meta">${summary}</div></div>`;
+}
+
+function caseForm() {
+  openModal(`<h3>Who did this?</h3>
+    <p class="muted">Sends the photo to all three girls. Only you and Mum/Dad see their answers.</p>
+    <form id="f">
+      <label for="note">What's the problem?</label>
+      <input id="note" required placeholder="e.g. Crisp packets on the sofa">
+      <label>Photo</label>
+      ${photoPicker('ph', 'Tap to take a photo')}
+      <label>Time to answer</label>
+      <div class="chips">${[[30, '30 mins'], [60, '1 hour'], [120, '2 hours'], [240, '4 hours']].map(([m, l], i) =>
+        `<button type="button" class="chip ${i === 2 ? 'on' : ''}" data-mins="${m}">${l}</button>`).join('')}</div>
+      <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" id="save">Send to all</button></div>
+    </form>`);
+  let mins = 120;
+  document.querySelectorAll('[data-mins]').forEach((b) => {
+    b.onclick = () => { document.querySelectorAll('[data-mins]').forEach((x) => x.classList.remove('on')); b.classList.add('on'); mins = Number(b.dataset.mins); };
+  });
+  const getFile = wirePicker('ph');
+  $('#cancel').onclick = closeModal;
+  $('#f').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const btn = $('#save');
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    try {
+      const file = getFile();
+      const path = file ? await uploadPhoto(file) : null;
+      const { error } = await sb.from('cases').insert({
+        note: $('#note').value.trim(), photo_path: path, deadline: new Date(Date.now() + mins * 60000).toISOString(),
+      });
+      if (error) throw error;
+      closeModal();
+      await loadAll();
+      toast('Sent to all three');
+    } catch (err) { toast('Could not send: ' + err.message); btn.disabled = false; btn.textContent = 'Send to all'; }
+  };
+}
+
+function renderCase() {
+  const c = state.cases.find((x) => String(x.id) === String(state.caseId));
+  if (!c) { state.view = 'home'; return render(); }
+  const closed = new Date(c.deadline) <= new Date();
+  const answers = caseAnswers(c);
+  const ownedUp = answers.filter((a) => a.answer === 'me');
+  const resolved = c.status === 'resolved';
+  $('#app').innerHTML = `${header('Who did this?')}
+    <div class="card">
+      <div class="name">${esc(c.note || 'Who did this?')}</div>
+      <p class="muted">Sent ${esc(fmtWhen(c.created_at))} · ${closed ? 'time is up' : 'answers until ' + esc(fmtTime(c.deadline))}</p>
+      <div class="ph muted">${c.photo_path ? 'Loading photo…' : 'No photo'}</div>
+      <table class="board">${answers.map(({ child, answer }) => `<tr><td>${esc(child.name)}</td><td class="num">${answer === 'me' ? 'It was me' : answer === 'not_me' ? 'Not me' : closed ? 'No answer (counts as not me)' : 'Waiting…'}</td></tr>`).join('')}</table>
+    </div>
+    ${resolved ? `<div class="banner good">Closed: ${esc(c.resolution || '')}</div>` : `
+    <h2>Decide</h2>
+    <div class="card">
+      ${ownedUp.length ? `<p>${esc(ownedUp.map((a) => a.child.name).join(' and '))} owned up. Owning up earns leniency, but it's your call.</p>` : closed ? '<p>Nobody owned up in time.</p>' : '<p class="muted">You can decide now or wait until the time is up.</p>'}
+      ${answers.map(({ child }) => `<div class="row" style="margin:8px 0"><span>${esc(child.name)}</span>
+        <span><button class="secondary" data-letoff="${esc(child.id)}">Let off</button> <button class="bad" data-pt="${esc(child.id)}">Point</button></span></div>`).join('')}
+      <div class="actions" style="grid-template-columns:1fr">
+        <button class="bad" id="all3">All three get a point</button>
+        <button class="secondary" id="close-no">Close with no points</button>
+      </div>
+    </div>`}`;
+  wireHeader();
+  if (c.photo_path) {
+    sb.storage.from('photos').createSignedUrl(c.photo_path, 600).then(({ data }) => {
+      const ph = document.querySelector('.ph');
+      if (data && ph) { const img = document.createElement('img'); img.src = data.signedUrl; img.className = 'full'; img.alt = 'Photo'; ph.replaceWith(img); }
+    });
+  }
+  if (resolved) return;
+  const label = 'Who did this: ' + (c.note || 'mess');
+  const resolve = async (resolution) => {
+    const { error } = await sb.from('cases').update({ status: 'resolved', resolution, resolved_by: state.me.id, resolved_at: new Date().toISOString() }).eq('id', c.id);
+    if (error) throw error;
+  };
+  document.querySelectorAll('[data-pt]').forEach((b) => {
+    b.onclick = () => guard(b, async () => {
+      await givePoint(b.dataset.pt, 'Who did this?', label, c.photo_path);
+      await resolve(`Point to ${nameOf(b.dataset.pt)}`);
+      toast('Point given');
+    });
+  });
+  document.querySelectorAll('[data-letoff]').forEach((b) => {
+    b.onclick = () => guard(b, async () => {
+      await addEvent({ kind: 'shoutout', child_id: b.dataset.letoff, note: 'Owned up honestly: ' + (c.note || 'mess') });
+      await resolve(`${nameOf(b.dataset.letoff)} let off for owning up`);
+      toast('Let off, honesty noted');
+    });
+  });
+  $('#all3').onclick = () => guard($('#all3'), async () => {
+    for (const k of children()) await givePoint(k.id, 'Who did this?', label + ' (nobody owned up)', c.photo_path);
+    await resolve('Nobody owned up: all three got a point');
+    toast('All three got a point');
+  });
+  $('#close-no').onclick = () => guard($('#close-no'), async () => { await resolve('Closed with no points'); toast('Closed'); });
+}
+
+/* ---------- Records ---------- */
+
+function weeksBetween(from, to) {
+  const out = [];
+  const w = weekStart(from);
+  while (w <= to) { out.push(new Date(w)); w.setDate(w.getDate() + 7); }
+  return out.reverse();
+}
+
+function renderRecords() {
+  const sel = state.recordsChild;
+  const kids = children();
+  const inScope = (e) => sel === 'all' || e.child_id === sel;
+  const evs = state.events.filter(inScope);
+  const firstDate = kids.length ? new Date(Math.min(...kids.map((k) => new Date(k.created_at).getTime()))) : new Date();
+  const weeks = weeksBetween(firstDate, new Date());
+  const inWeek = (e, w) => { const t = new Date(e.created_at); const end = new Date(w); end.setDate(end.getDate() + 7); return t >= w && t < end; };
+  const pts = (e) => e.kind === 'point' && live(e);
+  const wk = (w) => w.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+
+  let table;
+  if (sel === 'all') {
+    table = `<table class="board"><tr><td><strong>Week of</strong></td>${kids.map((k) => `<td class="num">${esc(k.name)}</td>`).join('')}</tr>
+      ${weeks.map((w) => `<tr><td>${wk(w)}</td>${kids.map((k) => `<td class="num">${state.events.filter((e) => e.child_id === k.id && pts(e) && inWeek(e, w)).length}</td>`).join('')}</tr>`).join('')}</table>
+      <p class="muted">Points per week (cancelled points not counted).</p>`;
+  } else {
+    table = `<table class="board"><tr><td><strong>Week of</strong></td><td class="num">Points</td><td class="num">Room</td><td class="num">Chores</td><td class="num">Earned</td></tr>
+      ${weeks.map((w) => {
+        const we = evs.filter((e) => inWeek(e, w));
+        const room = we.filter((e) => e.kind === 'room' && live(e)).sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+        const chores = we.filter((e) => e.kind === 'chore' && e.status === 'approved');
+        const earned = chores.reduce((s, e) => s + Number(e.amount || 0), 0);
+        return `<tr><td>${wk(w)}</td><td class="num">${we.filter(pts).length}</td><td class="num">${room ? { passed: '✓', failed: '✗', pending: '…' }[room.status] || '' : '–'}</td><td class="num">${chores.length}</td><td class="num">${money(earned)}</td></tr>`;
+      }).join('')}</table>`;
+  }
+
+  const fourWeeksAgo = new Date(weekStart().getTime() - 3 * 7 * DAY);
+  const reasons = {};
+  evs.filter(pts).forEach((e) => {
+    const r = e.category || 'Other (typed reason)';
+    reasons[r] = reasons[r] || { all: 0, recent: 0 };
+    reasons[r].all += 1;
+    if (new Date(e.created_at) >= fourWeeksAgo) reasons[r].recent += 1;
+  });
+  const reasonRows = Object.entries(reasons).sort((a, b) => b[1].all - a[1].all)
+    .map(([r, n]) => `<tr><td>${esc(r)}</td><td class="num">${n.recent}</td><td class="num">${n.all}</td></tr>`).join('');
+
+  const photos = evs.filter((e) => e.photo_path).slice(0, state.photoLimit || 24);
+
+  $('#app').innerHTML = `${header('Records')}
+    <div class="chips">${[['all', 'Everyone'], ...kids.map((k) => [k.id, k.name])].map(([id, n]) =>
+      `<button class="chip ${sel === id ? 'on' : ''}" data-sel="${esc(id)}">${esc(n)}</button>`).join('')}</div>
+    <h2>Week by week</h2><div class="card">${table}</div>
+    <h2>Points by reason</h2>
+    <div class="card">${reasonRows ? `<table class="board"><tr><td></td><td class="num">Last 4 wks</td><td class="num">All time</td></tr>${reasonRows}</table>` : '<p class="muted">No points yet.</p>'}</div>
+    <h2>Photos</h2>
+    <div class="card"><div class="gallery">${photos.map((e) => `<figure data-full="${esc(e.photo_path)}"><div class="thumb" data-thumb="${esc(e.photo_path)}"></div>
+      <figcaption>${esc(nameOf(e.child_id))} · ${esc({ point: 'Point', shoutout: 'Shout-out', chore: 'Chore', room: 'Room' }[e.kind] || e.kind)}${e.status === 'cancelled' ? ' (cancelled)' : ''}<br>${esc(fmtWhen(e.created_at))}</figcaption></figure>`).join('') || '<p class="muted">No photos yet.</p>'}</div>
+      ${evs.filter((e) => e.photo_path).length > photos.length ? '<div class="center"><button class="link" id="more">Show more</button></div>' : ''}</div>
+    <h2>Export</h2>
+    <div class="card"><p class="muted">Everything, including cancelled items and "Who did this?" outcomes, as a spreadsheet file you can open in Excel.</p>
+      <div class="actions" style="grid-template-columns:1fr"><button id="csv">Download spreadsheet (CSV)</button></div></div>`;
+  wireHeader();
+  document.querySelectorAll('[data-sel]').forEach((b) => { b.onclick = () => { state.recordsChild = b.dataset.sel; state.photoLimit = 24; render(); }; });
+  document.querySelectorAll('[data-full]').forEach((f) => { f.onclick = () => showPhoto(f.dataset.full); });
+  const more = $('#more');
+  if (more) more.onclick = () => { state.photoLimit = (state.photoLimit || 24) + 24; render(); };
+  $('#csv').onclick = downloadCsv;
+  const paths = photos.map((e) => e.photo_path);
+  if (paths.length) {
+    sb.storage.from('photos').createSignedUrls(paths, 600).then(({ data }) => {
+      (data || []).forEach((d) => {
+        if (!d.signedUrl) return;
+        document.querySelectorAll(`[data-thumb="${CSS.escape(d.path)}"]`).forEach((el) => { el.style.backgroundImage = `url("${d.signedUrl}")`; });
+      });
+    });
+  }
+}
+
+function downloadCsv() {
+  const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const rows = [['Date', 'Time', 'Week starting', 'Girl', 'Type', 'Status', 'Reason / note', 'Category', 'Amount (£)', 'Given by', 'Reviewed by', 'Has photo']];
+  state.events.slice().sort((a, b) => new Date(a.created_at) - new Date(b.created_at)).forEach((e) => {
+    const d = new Date(e.created_at);
+    rows.push([d.toLocaleDateString('en-GB'), d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }), weekStart(d).toLocaleDateString('en-GB'),
+      nameOf(e.child_id), e.kind, e.status, e.note || '', e.category || '', Number(e.amount || 0).toFixed(2),
+      nameOf(e.created_by), e.reviewed_by ? nameOf(e.reviewed_by) : '', e.photo_path ? 'Yes' : 'No']);
+  });
+  rows.push([]);
+  rows.push(['Who did this? cases']);
+  rows.push(['Date', 'Problem', ...children().map((k) => k.name + ' answered'), 'Outcome']);
+  state.cases.slice().reverse().forEach((c) => {
+    rows.push([new Date(c.created_at).toLocaleDateString('en-GB'), c.note || '',
+      ...caseAnswers(c).map((a) => (a.answer === 'me' ? 'It was me' : a.answer === 'not_me' ? 'Not me' : 'No answer')), c.resolution || (c.status === 'open' ? 'Open' : '')]);
+  });
+  const csv = '\ufeff' + rows.map((r) => r.map(q).join(',')).join('\r\n');
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `family-points-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
 /* ---------- forms ---------- */
