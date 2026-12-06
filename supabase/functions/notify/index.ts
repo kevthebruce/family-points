@@ -1,0 +1,187 @@
+// Family Points: sends push notifications.
+// Called by the database (when points, photos etc. are added) and by an hourly schedule.
+// Deploy in Supabase: Edge Functions > Deploy a new function > Via Editor, name it "notify", paste this file.
+
+import webpush from "npm:web-push@3.6.7";
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+// Keep these in step with app.js.
+const POINT_LIMIT = 5;
+const LOCKDOWN_DAYS = 5;
+const TZ = "Europe/London";
+const APP_URL = "https://kevthebruce.github.io/family-points/";
+
+const SECRET = Deno.env.get("NOTIFY_SECRET") ?? "";
+webpush.setVapidDetails(APP_URL, Deno.env.get("VAPID_PUBLIC_KEY") ?? "", Deno.env.get("VAPID_PRIVATE_KEY") ?? "");
+
+function serviceKey(): string {
+  try {
+    const keys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") ?? "{}");
+    if (keys.default) return keys.default;
+  } catch (_) { /* fall through to the legacy key */ }
+  return Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+}
+const db = createClient(Deno.env.get("SUPABASE_URL") ?? "", serviceKey(), { auth: { persistSession: false } });
+
+/* ---------- UK time helpers ---------- */
+
+function londonParts(d: Date) {
+  const f = new Intl.DateTimeFormat("en-GB", {
+    timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", weekday: "short", hour12: false,
+  });
+  const p: Record<string, string> = {};
+  for (const x of f.formatToParts(d)) p[x.type] = x.value;
+  return {
+    y: +p.year, m: +p.month, d: +p.day, h: (+p.hour) % 24, min: +p.minute,
+    wd: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(p.weekday),
+  };
+}
+function offsetMs(d: Date) {
+  const p = londonParts(d);
+  return Date.UTC(p.y, p.m - 1, p.d, p.h, p.min) - Math.floor(d.getTime() / 60000) * 60000;
+}
+function londonMidnight(y: number, m: number, d: number) {
+  const guess = new Date(Date.UTC(y, m - 1, d));
+  return new Date(guess.getTime() - offsetMs(guess));
+}
+function weekStart(d: Date) {
+  const p = londonParts(d);
+  return londonMidnight(p.y, p.m, p.d - p.wd); // back to Sunday
+}
+const fmtTime = (d: Date) => d.toLocaleTimeString("en-GB", { timeZone: TZ, hour: "2-digit", minute: "2-digit" });
+const fmtDay = (d: Date) => d.toLocaleDateString("en-GB", { timeZone: TZ, weekday: "long", day: "numeric", month: "short" });
+const money = (n: number) => (n < 0 ? "-£" : "£") + Math.abs(n).toFixed(2);
+
+/* ---------- people and sending ---------- */
+
+type Profile = { id: string; name: string; role: string };
+async function profiles(): Promise<Profile[]> {
+  const { data } = await db.from("profiles").select("id,name,role");
+  return data ?? [];
+}
+
+async function send(userIds: string[], title: string, body: string, view = "home") {
+  if (!userIds.length) return;
+  const { data: subs } = await db.from("push_subscriptions").select("*").in("user_id", userIds);
+  const payload = JSON.stringify({ title, body, url: APP_URL + "#" + view });
+  await Promise.all((subs ?? []).map(async (s) => {
+    try {
+      await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, { TTL: 86400, urgency: "high" });
+    } catch (err) {
+      const code = (err as { statusCode?: number }).statusCode;
+      if (code === 404 || code === 410) await db.from("push_subscriptions").delete().eq("id", s.id); // phone unsubscribed
+      else console.error("push failed", code, String(err));
+    }
+  }));
+}
+
+/* ---------- rules (mirror the app) ---------- */
+
+async function livePoints(childId: string) {
+  const { data } = await db.from("events").select("created_at,status")
+    .eq("kind", "point").eq("child_id", childId).neq("status", "cancelled").order("created_at");
+  return (data ?? []).map((e) => new Date(e.created_at));
+}
+
+function lockdowns(points: Date[]) {
+  const byWeek = new Map<number, Date[]>();
+  for (const t of points) {
+    const k = weekStart(t).getTime();
+    byWeek.set(k, [...(byWeek.get(k) ?? []), t]);
+  }
+  const out: { start: Date; end: Date }[] = [];
+  for (const list of byWeek.values()) {
+    if (list.length >= POINT_LIMIT) {
+      const start = list[POINT_LIMIT - 1];
+      out.push({ start, end: new Date(start.getTime() + LOCKDOWN_DAYS * 864e5) });
+    }
+  }
+  return out;
+}
+
+/* ---------- what happened → who hears about it ---------- */
+
+// deno-lint-ignore no-explicit-any
+async function onChange(table: string, op: string, r: any, old: any) {
+  const people = await profiles();
+  const name = (id: string) => people.find((p) => p.id === id)?.name ?? "Someone";
+  const parents = people.filter((p) => p.role === "parent").map((p) => p.id);
+  const kids = people.filter((p) => p.role === "child").map((p) => p.id);
+
+  if (table === "events" && op === "INSERT") {
+    if (r.kind === "point" && r.status !== "cancelled") {
+      await send([r.child_id], `Behaviour point from ${name(r.created_by)}`, r.note || r.category || "Check the app");
+      const thisWeek = (await livePoints(r.child_id)).filter((t) => t >= weekStart(new Date()));
+      if (thisWeek.length === POINT_LIMIT) {
+        const until = fmtDay(new Date(Date.now() + LOCKDOWN_DAYS * 864e5));
+        await send(parents, `${name(r.child_id)} has hit ${POINT_LIMIT} points`, `Turn on Downtime in Screen Time. Lockdown runs until ${until}.`);
+        await send([r.child_id], `That's ${POINT_LIMIT} points this week`, `Your phone goes into lockdown until ${until}.`);
+      }
+    } else if (r.kind === "shoutout") {
+      await send([r.child_id], `Shout-out from ${name(r.created_by)} 🌟`, r.note || "Well done!");
+    } else if (r.kind === "chore" && r.status === "pending") {
+      await send(parents, `Chore photo from ${name(r.child_id)}`, `${r.note || "Chore done"}. Tap to check.`, "review");
+    } else if (r.kind === "room" && r.status === "pending") {
+      await send(parents, `Room photo from ${name(r.child_id)}`, "Tap to pass or fail.", "review");
+    }
+  }
+
+  if (table === "events" && op === "UPDATE" && old && old.status === "pending" && r.status !== old.status) {
+    if (r.kind === "chore" && r.status === "approved") {
+      const amt = Number(r.amount || 0);
+      await send([r.child_id], amt > 0 ? `Chore approved: ${money(amt)} added` : "Chore approved", amt > 0 ? (r.note || "Nice work") : `Thanks for: ${r.note || "your chore"}`);
+    } else if (r.kind === "chore" && r.status === "rejected") {
+      await send([r.child_id], "Chore not approved", r.note || "Ask Mum or Dad why");
+    } else if (r.kind === "room" && r.status === "passed") {
+      await send([r.child_id], "Room check passed ✓", "Nice one. See you next Sunday.");
+    } else if (r.kind === "room" && r.status === "failed") {
+      await send([r.child_id], "Room check failed", "Your room wasn't up to standard.");
+    }
+  }
+
+  if (table === "cases" && op === "INSERT") {
+    await send(kids, "❓ Who did this?", `${r.note || "Mum or Dad need an answer"}. Answer by ${fmtTime(new Date(r.deadline))}.`);
+  }
+
+  if (table === "case_answers" && op === "INSERT" && r.answer === "me") {
+    const { data: c } = await db.from("cases").select("note").eq("id", r.case_id).single();
+    await send(parents, `${name(r.child_id)} owned up`, c?.note || "Who did this?", "home");
+  }
+}
+
+// Runs every hour: Sunday 11am room reminder, and "lockdown over" reminders.
+async function tick() {
+  const now = new Date();
+  const p = londonParts(now);
+  const people = await profiles();
+  const parents = people.filter((x) => x.role === "parent").map((x) => x.id);
+  const kids = people.filter((x) => x.role === "child");
+
+  if (p.wd === 0 && p.h === 11) {
+    await send(kids.map((k) => k.id), "Room check today 📷", "Send your room photo in the app by 3:30pm.");
+  }
+
+  for (const k of kids) {
+    for (const l of lockdowns(await livePoints(k.id))) {
+      if (l.end <= now && l.end.getTime() > now.getTime() - 3600e3) {
+        await send(parents, `${k.name}'s lockdown is over`, "Turn Downtime off in Screen Time.");
+        await send([k.id], "Lockdown over", "Mum or Dad will switch your phone back to normal.");
+      }
+    }
+  }
+}
+
+Deno.serve(async (req) => {
+  if (!SECRET || req.headers.get("x-notify-secret") !== SECRET) return new Response("forbidden", { status: 403 });
+  try {
+    const body = await req.json();
+    if (body.action === "tick") await tick();
+    else if (body.action === "test") await send([body.user_id], "Test notification", "Notifications are working 🎉");
+    else await onChange(body.table, body.op, body.record, body.old);
+    return new Response("ok");
+  } catch (err) {
+    console.error(err);
+    return new Response(String(err), { status: 500 });
+  }
+});

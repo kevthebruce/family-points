@@ -166,6 +166,12 @@ async function loadAll() {
   state.cases = c.error ? [] : c.data;
   state.answers = a.error ? [] : a.data;
   state.me = state.profiles.find((x) => x.id === user.id) || null;
+  if (state.me && !loadAll.didInit) {
+    loadAll.didInit = true;
+    refreshSubscription();
+    if (location.hash === '#review' && state.me.role === 'parent') state.view = 'review';
+    if (location.hash) history.replaceState(null, '', location.pathname);
+  }
   if (!state.me) {
     $('#app').innerHTML = `<div class="card">This login isn't linked to a family member yet. Run the link-logins SQL in Supabase, then reopen the app.
       <div class="actions"><button class="secondary" id="out">Sign out</button></div></div>`;
@@ -356,6 +362,7 @@ function renderParentHome() {
     : '';
   const open = state.cases.filter((c) => c.status === 'open');
   $('#app').innerHTML = `${header('Family Points')}
+    ${notifyCard()}
     ${reviewBanner}
     <div class="actions">
       <button class="secondary" id="go-who">❓ Who did this?</button>
@@ -373,6 +380,7 @@ function renderParentHome() {
   document.querySelectorAll('[data-child]').forEach((el) => { el.onclick = () => go('child', { childId: el.dataset.child }); });
   const gr = $('#go-review');
   if (gr) gr.onclick = () => go('review');
+  wireNotifyCard();
   $('#go-who').onclick = () => caseForm();
   $('#go-records').onclick = () => go('records');
   document.querySelectorAll('[data-case]').forEach((el) => { el.onclick = () => go('case', { caseId: el.dataset.case }); });
@@ -431,6 +439,7 @@ function renderChildHome() {
   const myAnswer = (c) => state.answers.find((a) => String(a.case_id) === String(c.id) && a.child_id === me.id);
   const toAnswer = state.cases.filter((c) => c.status === 'open' && (new Date(c.deadline) > now || myAnswer(c)));
   $('#app').innerHTML = `${header('Hi ' + me.name)}
+    ${notifyCard()}
     ${toAnswer.map((c) => {
       const mine = myAnswer(c);
       return `<div class="card who">
@@ -456,6 +465,7 @@ function renderChildHome() {
     <div class="center"><button class="link" id="out">Sign out</button></div>`;
   wireHeader();
   wirePhotos();
+  wireNotifyCard();
   document.querySelectorAll('[data-ans]').forEach((b) => {
     b.onclick = () => guard(b, async () => {
       const { error } = await sb.from('case_answers').insert({ case_id: Number(b.dataset.c), child_id: me.id, answer: b.dataset.ans });
@@ -530,6 +540,69 @@ async function guard(button, fn) {
     toast('Something went wrong: ' + (err.message || err));
     button.disabled = false;
   }
+}
+
+/* ---------- notifications ---------- */
+
+const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+function b64ToBytes(b64) {
+  const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+async function saveSubscription(sub) {
+  const j = sub.toJSON();
+  const { error } = await sb.from('push_subscriptions')
+    .upsert({ user_id: state.me.id, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth }, { onConflict: 'endpoint' });
+  if (error) throw error;
+}
+
+// If notifications are already allowed, make sure this phone's subscription is saved (quietly).
+async function refreshSubscription() {
+  try {
+    if (!pushSupported() || Notification.permission !== 'granted' || !state.me) return;
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(APP_CONFIG.vapidPublicKey) });
+    await saveSubscription(sub);
+  } catch (e) { console.warn('push refresh failed', e); }
+}
+
+async function enableNotifications(btn) {
+  btn.disabled = true;
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { toast('Notifications were not allowed. You can change this in iPhone Settings.'); btn.disabled = false; return; }
+    const reg = await navigator.serviceWorker.ready;
+    const sub = (await reg.pushManager.getSubscription())
+      || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(APP_CONFIG.vapidPublicKey) });
+    await saveSubscription(sub);
+    toast('Notifications are on');
+    render();
+  } catch (err) {
+    toast('Could not turn on notifications: ' + (err.message || err));
+    btn.disabled = false;
+  }
+}
+
+// A small card on the home screen: either the "turn on" button or a hint to install the app first.
+function notifyCard() {
+  if (!pushSupported() && !isStandalone()) {
+    return '<div class="card muted">To get notifications: open this in Safari, tap Share, then Add to Home Screen, and open it from the new icon.</div>';
+  }
+  if (!pushSupported()) return '';
+  if (Notification.permission === 'granted') return '';
+  if (Notification.permission === 'denied') return '<div class="card muted">Notifications are blocked. To fix: iPhone Settings → Notifications → Points → Allow.</div>';
+  return `<div class="card"><div class="row"><span><strong>🔔 Turn on notifications</strong><br><span class="muted">So you know straight away about points, shout-outs and photos.</span></span></div>
+    <div class="actions" style="grid-template-columns:1fr"><button id="notify-on">Turn on notifications</button></div></div>`;
+}
+
+function wireNotifyCard() {
+  const b = $('#notify-on');
+  if (b) b.onclick = () => enableNotifications(b);
 }
 
 /* ---------- Who did this? ---------- */
