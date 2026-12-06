@@ -1,0 +1,671 @@
+/* Family Points app — plain JavaScript, no build step. */
+
+const CATEGORIES = ['Left mess out', 'Not ready on time', 'Chore not done', 'Attitude', 'Room inspection failed'];
+const POINT_LIMIT = 3;
+const LOCKDOWN_DAYS = 5;
+const ROOM_DEADLINE = { day: 0, hour: 15, minute: 30 }; // Sunday 3:30pm
+const DAY = 24 * 60 * 60 * 1000;
+const EMAIL_DOMAIN = (window.APP_CONFIG && window.APP_CONFIG.emailDomain) || '@example.com';
+
+const state = { me: null, profiles: [], events: [], view: 'home', childId: null };
+let sb = null;
+
+/* ---------- small helpers ---------- */
+
+const $ = (sel) => document.querySelector(sel);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = (n) => (n < 0 ? '-£' : '£') + Math.abs(n).toFixed(2);
+const nameOf = (id) => state.profiles.find((p) => p.id === id)?.name || 'Someone';
+const children = () => state.profiles.filter((p) => p.role === 'child').sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+const isParent = () => state.me?.role === 'parent';
+
+function weekStart(date = new Date()) {
+  const d = new Date(date);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - d.getDay()); // back to Sunday
+  return d;
+}
+
+function fmtWhen(iso) {
+  const d = new Date(iso);
+  const today = new Date();
+  const sameDay = d.toDateString() === today.toDateString();
+  const time = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  if (sameDay) return 'Today ' + time;
+  return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }) + ' ' + time;
+}
+
+const fmtDay = (d) => d.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'short' });
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.add('hidden'), 2600);
+}
+
+function openModal(html) {
+  const m = $('#modal');
+  m.innerHTML = `<div class="sheet">${html}</div>`;
+  m.classList.remove('hidden');
+  m.onclick = (e) => { if (e.target === m) closeModal(); };
+}
+function closeModal() { $('#modal').classList.add('hidden'); $('#modal').innerHTML = ''; }
+
+/* ---------- the rules, worked out from the event history ---------- */
+
+function pointsFor(childId) {
+  return state.events.filter((e) => e.kind === 'point' && e.child_id === childId);
+}
+
+function pointsThisWeek(childId) {
+  const start = weekStart();
+  return pointsFor(childId).filter((e) => new Date(e.created_at) >= start);
+}
+
+// Lockdown starts at the 3rd point in a week and lasts 5 days.
+function lockdownFor(childId) {
+  const byWeek = {};
+  pointsFor(childId)
+    .slice()
+    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
+    .forEach((p) => {
+      const k = weekStart(p.created_at).getTime();
+      (byWeek[k] = byWeek[k] || []).push(p);
+    });
+  let latest = null;
+  Object.values(byWeek).forEach((list) => {
+    if (list.length >= POINT_LIMIT) {
+      const start = new Date(list[POINT_LIMIT - 1].created_at);
+      const end = new Date(start.getTime() + LOCKDOWN_DAYS * DAY);
+      if (!latest || end > latest.end) latest = { start, end };
+    }
+  });
+  if (!latest) return null;
+  const now = new Date();
+  if (now < latest.end) return { ...latest, active: true };
+  if (now < new Date(latest.end.getTime() + DAY)) return { ...latest, justEnded: true };
+  return null;
+}
+
+function balanceFor(childId) {
+  return state.events
+    .filter((e) => e.child_id === childId && (e.kind === 'money' || (e.kind === 'chore' && e.status === 'approved')))
+    .reduce((sum, e) => sum + Number(e.amount || 0), 0);
+}
+
+// One choice for every completed week (Sunday to Sunday) with zero points.
+function choicesFor(child) {
+  const points = pointsFor(child.id).map((p) => new Date(p.created_at).getTime());
+  const thisWeek = weekStart();
+  // Step week by week in local time (safe across clock changes). First full week after joining.
+  const w = weekStart(child.created_at);
+  w.setDate(w.getDate() + 7);
+  let earned = 0;
+  while (true) {
+    const end = new Date(w);
+    end.setDate(end.getDate() + 7);
+    if (end > thisWeek) break;
+    const a = w.getTime();
+    const b = end.getTime();
+    if (!points.some((t) => t >= a && t < b)) earned += 1;
+    w.setDate(w.getDate() + 7);
+  }
+  const spent = state.events.filter((e) => e.kind === 'choice_spent' && e.child_id === child.id).length;
+  return { earned, spent, banked: Math.max(0, earned - spent) };
+}
+
+function roomStatusThisWeek(childId) {
+  const start = weekStart();
+  return state.events
+    .filter((e) => e.kind === 'room' && e.child_id === childId && new Date(e.created_at) >= start)
+    .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0] || null;
+}
+
+function roomDeadlinePassed() {
+  const now = new Date();
+  const deadline = weekStart();
+  deadline.setHours(ROOM_DEADLINE.hour, ROOM_DEADLINE.minute, 0, 0);
+  return now >= deadline;
+}
+
+// After Sunday 3:30pm: girls with no room photo and no room point yet this week.
+function missingRoomPhotos() {
+  if (!roomDeadlinePassed()) return [];
+  const start = weekStart();
+  const deadline = weekStart();
+  deadline.setHours(ROOM_DEADLINE.hour, ROOM_DEADLINE.minute, 0, 0);
+  return children().filter((c) => new Date(c.created_at) < deadline && !roomStatusThisWeek(c.id)
+    && !pointsFor(c.id).some((p) => p.category === 'Room inspection failed' && new Date(p.created_at) >= start));
+}
+
+const pendingReviews = () => state.events.filter((e) => (e.kind === 'chore' || e.kind === 'room') && e.status === 'pending');
+
+/* ---------- data ---------- */
+
+async function loadAll() {
+  const { data: { user } } = await sb.auth.getUser();
+  if (!user) return renderLogin();
+  const [p, e] = await Promise.all([
+    sb.from('profiles').select('*'),
+    sb.from('events').select('*').order('created_at', { ascending: false }).limit(3000),
+  ]);
+  if (p.error || e.error) {
+    $('#app').innerHTML = `<div class="card">Couldn't load data: ${esc((p.error || e.error).message)}</div>`;
+    return;
+  }
+  state.profiles = p.data;
+  state.events = e.data;
+  state.me = state.profiles.find((x) => x.id === user.id) || null;
+  if (!state.me) {
+    $('#app').innerHTML = `<div class="card">This login isn't linked to a family member yet. Run the link-logins SQL in Supabase, then reopen the app.
+      <div class="actions"><button class="secondary" id="out">Sign out</button></div></div>`;
+    $('#out').onclick = signOut;
+    return;
+  }
+  render();
+}
+
+async function addEvent(row) {
+  const { error } = await sb.from('events').insert(row);
+  if (error) throw error;
+}
+
+async function updateEvent(id, patch) {
+  const { error } = await sb.from('events').update(patch).eq('id', id);
+  if (error) throw error;
+}
+
+async function shrinkPhoto(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = url;
+    });
+    const max = 1280;
+    const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    return await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.72));
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function uploadPhoto(file) {
+  const blob = await shrinkPhoto(file);
+  const path = `${state.me.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`;
+  const { error } = await sb.storage.from('photos').upload(path, blob, { contentType: 'image/jpeg' });
+  if (error) throw error;
+  return path;
+}
+
+async function showPhoto(path) {
+  const { data, error } = await sb.storage.from('photos').createSignedUrl(path, 600);
+  if (error) return toast("Couldn't load photo");
+  openModal(`<img class="full" src="${esc(data.signedUrl)}" alt="Photo"><div class="foot"><button class="secondary" id="close">Close</button></div>`);
+  $('#close').onclick = closeModal;
+}
+
+async function signOut() {
+  await sb.auth.signOut();
+  renderLogin();
+}
+
+/* ---------- screens ---------- */
+
+function renderLogin() {
+  $('#app').innerHTML = `
+    <div class="login">
+      <h1>Family Points</h1>
+      <form id="login" class="card">
+        <label for="name">Name</label>
+        <input id="name" autocomplete="username" autocapitalize="none" placeholder="e.g. Dad">
+        <label for="pin">PIN</label>
+        <input id="pin" type="password" inputmode="numeric" autocomplete="current-password">
+        <div class="actions" style="grid-template-columns:1fr"><button type="submit">Sign in</button></div>
+        <p class="muted center" id="err"></p>
+      </form>
+    </div>`;
+  $('#login').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const email = $('#name').value.trim().toLowerCase().replace(/\s+/g, '') + EMAIL_DOMAIN;
+    const { error } = await sb.auth.signInWithPassword({ email, password: $('#pin').value });
+    if (error) { $('#err').textContent = 'Name or PIN not right. Try again.'; return; }
+    loadAll();
+  };
+}
+
+function header(title) {
+  return `<header class="top">
+    <div>${state.view !== 'home' ? '<button class="link" id="back">‹ Back</button>' : ''}<h1>${esc(title)}</h1></div>
+    <div class="center"><div class="who">${esc(state.me.name)}</div><button class="link" id="refresh">Refresh</button></div>
+  </header>`;
+}
+
+function wireHeader() {
+  const back = $('#back');
+  if (back) back.onclick = () => { state.view = 'home'; render(); };
+  $('#refresh').onclick = () => loadAll().then(() => toast('Up to date'));
+}
+
+function childCard(child, { tappable, hideMoney = false }) {
+  const pts = pointsThisWeek(child.id).length;
+  const lock = lockdownFor(child.id);
+  const ch = choicesFor(child);
+  const dots = Array.from({ length: POINT_LIMIT }, (_, i) => `<span class="dot ${i < pts ? 'on' : ''}"></span>`).join('');
+  let banner = '';
+  if (lock?.active) banner = `<div class="banner bad">Phone lockdown until ${esc(fmtDay(lock.end))}</div>`;
+  else if (lock?.justEnded && isParent()) banner = `<div class="banner warn">Lockdown ended. Turn Downtime off in Screen Time.</div>`;
+  const room = roomStatusThisWeek(child.id);
+  const roomTxt = room ? { pending: 'Room: waiting for check', passed: 'Room: passed ✓', failed: 'Room: failed' }[room.status] || '' : '';
+  return `<div class="card ${tappable ? 'tap' : ''}" data-child="${esc(child.id)}">
+    <div class="row"><span class="name">${esc(child.name)}</span><span class="dots" title="${pts} point(s) this week">${dots}</span></div>
+    <div class="meta"><span>${pts} point${pts === 1 ? '' : 's'} this week</span><span>Choices: ${ch.banked}</span>${hideMoney ? '' : `<span>Pocket money: ${money(balanceFor(child.id))}</span>`}${roomTxt ? `<span>${esc(roomTxt)}</span>` : ''}</div>
+    ${banner}
+  </div>`;
+}
+
+function eventLine(e, { showChild }) {
+  const who = showChild ? `<strong>${esc(nameOf(e.child_id))}</strong> · ` : '';
+  let tag = '';
+  let text = '';
+  switch (e.kind) {
+    case 'point': tag = '<span class="tag point">Point</span>'; text = e.note || e.category; break;
+    case 'shoutout': tag = '<span class="tag good">Shout-out</span>'; text = e.note; break;
+    case 'chore':
+      tag = e.status === 'pending' ? '<span class="tag pending">Chore · waiting</span>'
+        : e.status === 'approved' ? `<span class="tag good">Chore · ${money(Number(e.amount))}</span>`
+        : '<span class="tag neutral">Chore · not approved</span>';
+      text = e.note || 'Chore done';
+      break;
+    case 'room':
+      tag = { pending: '<span class="tag pending">Room · waiting</span>', passed: '<span class="tag good">Room · passed</span>', failed: '<span class="tag point">Room · failed</span>' }[e.status] || '';
+      text = 'Room photo';
+      break;
+    case 'money': tag = `<span class="tag ${Number(e.amount) < 0 ? 'point' : 'good'}">${money(Number(e.amount))}</span>`; text = e.note || 'Pocket money adjustment'; break;
+    case 'choice_spent': tag = '<span class="tag neutral">Choice used</span>'; text = e.note; break;
+  }
+  const photo = e.photo_path ? ` <button class="link" data-photo="${esc(e.photo_path)}">📷 Photo</button>` : '';
+  const by = e.created_by !== e.child_id ? ` · from ${esc(nameOf(e.created_by))}` : '';
+  return `<div class="item">${who}${tag}${esc(text)}${photo}<div class="when">${esc(fmtWhen(e.created_at))}${by}</div></div>`;
+}
+
+function wirePhotos(root = document) {
+  root.querySelectorAll('[data-photo]').forEach((b) => { b.onclick = (ev) => { ev.stopPropagation(); showPhoto(b.dataset.photo); }; });
+}
+
+function leaderboard() {
+  const rows = children()
+    .map((c) => ({ c, ch: choicesFor(c) }))
+    .sort((a, b) => b.ch.banked - a.ch.banked)
+    .map(({ c, ch }) => `<tr><td>${esc(c.name)}</td><td class="num">${ch.banked} choice${ch.banked === 1 ? '' : 's'}</td></tr>`)
+    .join('');
+  return `<h2>Choosing leaderboard</h2><div class="card"><table class="board">${rows}</table>
+    <p class="muted">A clean week (Sunday to Sunday, no points) earns one choice: takeaway, Sunday dinner, pudding or film.</p></div>`;
+}
+
+function render() {
+  if (state.view === 'child' && isParent()) return renderChild();
+  if (state.view === 'review' && isParent()) return renderReview();
+  return isParent() ? renderParentHome() : renderChildHome();
+}
+
+function renderParentHome() {
+  const pending = pendingReviews().length;
+  const missing = missingRoomPhotos();
+  const reviewBanner = pending || missing.length
+    ? `<div class="card tap" id="go-review"><div class="row"><span class="name">To check</span><span>›</span></div>
+       <div class="meta">${pending ? `<span>${pending} photo${pending === 1 ? '' : 's'} waiting</span>` : ''}${missing.length ? `<span>No room photo: ${esc(missing.map((c) => c.name).join(', '))}</span>` : ''}</div></div>`
+    : '';
+  $('#app').innerHTML = `${header('Family Points')}
+    ${reviewBanner}
+    <h2>This week</h2>
+    ${children().map((c) => childCard(c, { tappable: true })).join('') || '<div class="card muted">No girls set up yet.</div>'}
+    ${leaderboard()}
+    <h2>Recent</h2>
+    <div class="card feed">${state.events.slice(0, 25).map((e) => eventLine(e, { showChild: true })).join('') || '<p class="muted">Nothing yet.</p>'}</div>
+    <div class="center"><button class="link" id="out">Sign out</button></div>`;
+  wireHeader();
+  wirePhotos();
+  document.querySelectorAll('[data-child]').forEach((el) => { el.onclick = () => { state.view = 'child'; state.childId = el.dataset.child; render(); }; });
+  const gr = $('#go-review');
+  if (gr) gr.onclick = () => { state.view = 'review'; render(); };
+  $('#out').onclick = signOut;
+}
+
+function renderChild() {
+  const child = state.profiles.find((p) => p.id === state.childId);
+  if (!child) { state.view = 'home'; return render(); }
+  const ch = choicesFor(child);
+  const history = state.events.filter((e) => e.child_id === child.id);
+  $('#app').innerHTML = `${header(child.name)}
+    ${childCard(child, { tappable: false })}
+    <div class="actions">
+      <button class="bad" id="a-point">Give a point</button>
+      <button class="good" id="a-shout">Shout-out</button>
+      <button class="secondary" id="a-money">Pocket money</button>
+      <button class="secondary" id="a-choice" ${ch.banked ? '' : 'disabled'}>Use a choice</button>
+    </div>
+    <h2>History</h2>
+    <div class="card feed">${history.map((e) => eventLine(e, { showChild: false })).join('') || '<p class="muted">Nothing yet.</p>'}</div>`;
+  wireHeader();
+  wirePhotos();
+  $('#a-point').onclick = () => pointForm(child);
+  $('#a-shout').onclick = () => shoutForm(child);
+  $('#a-money').onclick = () => moneyForm(child);
+  $('#a-choice').onclick = () => choiceForm(child);
+}
+
+function renderChildHome() {
+  const me = state.me;
+  const mine = state.events.filter((e) => e.child_id === me.id);
+  const sisters = children().filter((c) => c.id !== me.id);
+  const room = roomStatusThisWeek(me.id);
+  const roomNote = room
+    ? (room.status === 'pending' ? 'Room photo sent. Waiting for Mum or Dad.' : room.status === 'passed' ? 'Room passed this week ✓' : 'Room failed this week.')
+    : 'Room photo due Sunday by 3:30pm.';
+  $('#app').innerHTML = `${header('Hi ' + me.name)}
+    ${childCard(me, { tappable: false })}
+    <div class="actions">
+      <button class="good" id="c-chore">📷 Chore done</button>
+      <button id="c-room">📷 Room photo</button>
+    </div>
+    <p class="muted center">${esc(roomNote)}</p>
+    ${sisters.length ? `<h2>Sisters this week</h2>${sisters.map((c) => childCard(c, { tappable: false, hideMoney: true })).join('')}` : ''}
+    ${leaderboard()}
+    <h2>Your history</h2>
+    <div class="card feed">${mine.map((e) => eventLine(e, { showChild: false })).join('') || '<p class="muted">Nothing yet.</p>'}</div>
+    <div class="center"><button class="link" id="out">Sign out</button></div>`;
+  wireHeader();
+  wirePhotos();
+  $('#c-chore').onclick = () => submitPhotoForm('chore');
+  $('#c-room').onclick = () => submitPhotoForm('room');
+  $('#out').onclick = signOut;
+}
+
+function renderReview() {
+  const items = pendingReviews().slice().sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+  const missing = missingRoomPhotos();
+  $('#app').innerHTML = `${header('To check')}
+    ${missing.map((c) => `<div class="card"><div class="row"><span class="name">${esc(c.name)}</span></div>
+      <p class="muted">No room photo by 3:30pm.</p>
+      <div class="actions" style="grid-template-columns:1fr"><button class="bad" data-missing="${esc(c.id)}">Give a point</button></div></div>`).join('')}
+    ${items.map((e) => `<div class="card review" data-id="${e.id}">
+      <div class="row"><span class="name">${esc(nameOf(e.child_id))}</span><span class="muted">${esc(fmtWhen(e.created_at))}</span></div>
+      <div>${e.kind === 'chore' ? esc(e.note || 'Chore done') : 'Room photo'}</div>
+      <div class="ph muted">Loading photo…</div>
+      ${e.kind === 'chore'
+        ? `<div class="actions three"><button class="secondary" data-amt="0">£0</button><button class="good" data-amt="1">£1</button><button class="good" data-amt="2">£2</button></div>
+           <div class="actions" style="grid-template-columns:1fr"><button class="link" data-reject>Not approved</button></div>`
+        : `<div class="actions"><button class="good" data-pass>Pass</button><button class="bad" data-fail>Fail (point)</button></div>`}
+    </div>`).join('') || (missing.length ? '' : '<div class="card muted">Nothing to check.</div>')}`;
+  wireHeader();
+
+  document.querySelectorAll('[data-missing]').forEach((b) => {
+    b.onclick = () => guard(b, async () => {
+      await givePoint(b.dataset.missing, 'Room inspection failed', 'No room photo by Sunday 3:30pm', null);
+    });
+  });
+
+  document.querySelectorAll('.review').forEach(async (card) => {
+    const e = items.find((x) => String(x.id) === card.dataset.id);
+    if (e.photo_path) {
+      const { data } = await sb.storage.from('photos').createSignedUrl(e.photo_path, 600);
+      const ph = card.querySelector('.ph');
+      if (data) { const img = document.createElement('img'); img.src = data.signedUrl; img.alt = 'Photo'; ph.replaceWith(img); }
+      else ph.textContent = 'Photo unavailable';
+    }
+    const reviewed = { reviewed_by: state.me.id, reviewed_at: new Date().toISOString() };
+    card.querySelectorAll('[data-amt]').forEach((b) => {
+      b.onclick = () => guard(b, async () => {
+        await updateEvent(e.id, { status: 'approved', amount: Number(b.dataset.amt), ...reviewed });
+        toast(Number(b.dataset.amt) ? `Approved, ${money(Number(b.dataset.amt))} added` : 'Approved, thanks noted');
+      });
+    });
+    const rej = card.querySelector('[data-reject]');
+    if (rej) rej.onclick = () => guard(rej, async () => { await updateEvent(e.id, { status: 'rejected', ...reviewed }); });
+    const pass = card.querySelector('[data-pass]');
+    if (pass) pass.onclick = () => guard(pass, async () => { await updateEvent(e.id, { status: 'passed', ...reviewed }); toast('Room passed'); });
+    const fail = card.querySelector('[data-fail]');
+    if (fail) fail.onclick = () => guard(fail, async () => {
+      await updateEvent(e.id, { status: 'failed', ...reviewed });
+      await givePoint(e.child_id, 'Room inspection failed', 'Room not up to standard', e.photo_path);
+    });
+  });
+}
+
+// Disable a button while saving, then reload.
+async function guard(button, fn) {
+  button.disabled = true;
+  try {
+    await fn();
+    await loadAll();
+  } catch (err) {
+    console.error(err);
+    toast('Something went wrong: ' + (err.message || err));
+    button.disabled = false;
+  }
+}
+
+/* ---------- forms ---------- */
+
+function photoPicker(id, label) {
+  // capture="environment" opens the camera directly on iPhone, so old photos can't be reused.
+  return `<label class="photo-pick" for="${id}"><span id="${id}-txt">${esc(label)}</span>
+    <input type="file" id="${id}" accept="image/*" capture="environment"></label>`;
+}
+
+function wirePicker(id) {
+  const input = $('#' + id);
+  input.onchange = () => {
+    const f = input.files[0];
+    if (!f) return;
+    const holder = $('#' + id + '-txt');
+    holder.innerHTML = '';
+    const img = document.createElement('img');
+    img.src = URL.createObjectURL(f);
+    holder.appendChild(img);
+  };
+  return () => input.files[0] || null;
+}
+
+async function givePoint(childId, category, note, photoPath) {
+  const before = pointsThisWeek(childId).length;
+  await addEvent({ kind: 'point', child_id: childId, category, note, photo_path: photoPath });
+  if (before + 1 === POINT_LIMIT) {
+    const child = state.profiles.find((p) => p.id === childId);
+    const end = new Date(Date.now() + LOCKDOWN_DAYS * DAY);
+    await loadAll();
+    openModal(`<h3>${esc(child.name)} has hit ${POINT_LIMIT} points</h3>
+      <p>Phone lockdown runs until <strong>${esc(fmtDay(end))}</strong>.</p>
+      <p>On your iPhone: <strong>Settings → Screen Time → ${esc(child.name)} → Downtime</strong> and switch Downtime on.
+      Check <strong>Communication Limits</strong> allows Mum and Dad during Downtime.</p>
+      <p class="muted">The app will remind you when it's time to switch it off.</p>
+      <div class="foot"><button id="ok">Done</button></div>`);
+    $('#ok').onclick = closeModal;
+  }
+}
+
+function pointForm(child) {
+  openModal(`<h3>Point for ${esc(child.name)}</h3>
+    <form id="f">
+      <label>Quick reasons</label>
+      <div class="chips">${CATEGORIES.map((c) => `<button type="button" class="chip" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div>
+      <label for="note">Reason</label>
+      <textarea id="note" required placeholder="What happened?"></textarea>
+      <label>Photo (optional)</label>
+      ${photoPicker('ph', 'Tap to take a photo')}
+      <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" class="bad" id="save">Give point</button></div>
+    </form>`);
+  let category = null;
+  document.querySelectorAll('[data-cat]').forEach((b) => {
+    b.onclick = () => {
+      document.querySelectorAll('[data-cat]').forEach((x) => x.classList.remove('on'));
+      b.classList.add('on');
+      category = b.dataset.cat;
+      if (!$('#note').value.trim()) $('#note').value = category;
+    };
+  });
+  const getFile = wirePicker('ph');
+  $('#cancel').onclick = closeModal;
+  $('#f').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const btn = $('#save');
+    btn.disabled = true;
+    btn.textContent = 'Saving…';
+    try {
+      const file = getFile();
+      const path = file ? await uploadPhoto(file) : null;
+      closeModal();
+      await givePoint(child.id, category, $('#note')?.value?.trim() || category, path);
+      await loadAll();
+      toast('Point given');
+    } catch (err) {
+      toast('Could not save: ' + err.message);
+      btn.disabled = false;
+      btn.textContent = 'Give point';
+    }
+  };
+}
+
+function shoutForm(child) {
+  openModal(`<h3>Shout-out for ${esc(child.name)}</h3>
+    <form id="f">
+      <label for="note">What did she do well?</label>
+      <textarea id="note" required></textarea>
+      <label>Photo (optional)</label>
+      ${photoPicker('ph', 'Tap to take a photo')}
+      <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" class="good" id="save">Send</button></div>
+    </form>`);
+  const getFile = wirePicker('ph');
+  $('#cancel').onclick = closeModal;
+  $('#f').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const btn = $('#save');
+    btn.disabled = true;
+    try {
+      const file = getFile();
+      const path = file ? await uploadPhoto(file) : null;
+      await addEvent({ kind: 'shoutout', child_id: child.id, note: $('#note').value.trim(), photo_path: path });
+      closeModal();
+      await loadAll();
+      toast('Shout-out sent');
+    } catch (err) { toast('Could not save: ' + err.message); btn.disabled = false; }
+  };
+}
+
+function moneyForm(child) {
+  const bal = balanceFor(child.id);
+  openModal(`<h3>Pocket money: ${esc(child.name)}</h3>
+    <p class="muted">Current balance ${money(bal)}</p>
+    <form id="f">
+      <label for="type">What is this?</label>
+      <select id="type">
+        <option value="deduct">Take money off</option>
+        <option value="add">Add money</option>
+        <option value="paid">Paid in Rooster (clears balance)</option>
+      </select>
+      <label for="amt">Amount (£)</label>
+      <input id="amt" type="number" inputmode="decimal" step="0.01" min="0" value="1.00">
+      <label for="note">Note</label>
+      <input id="note" placeholder="Optional">
+      <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" id="save">Save</button></div>
+    </form>`);
+  $('#type').onchange = () => { if ($('#type').value === 'paid') $('#amt').value = Math.max(0, bal).toFixed(2); };
+  $('#cancel').onclick = closeModal;
+  $('#f').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const type = $('#type').value;
+    const amt = Math.abs(Number($('#amt').value || 0));
+    if (!amt) return toast('Enter an amount');
+    const signed = type === 'add' ? amt : -amt;
+    const defaultNote = { deduct: 'Money taken off', add: 'Money added', paid: 'Paid in Rooster' }[type];
+    $('#save').disabled = true;
+    try {
+      await addEvent({ kind: 'money', child_id: child.id, amount: signed, note: $('#note').value.trim() || defaultNote, category: type });
+      closeModal();
+      await loadAll();
+      toast('Saved');
+    } catch (err) { toast('Could not save: ' + err.message); $('#save').disabled = false; }
+  };
+}
+
+function choiceForm(child) {
+  openModal(`<h3>${esc(child.name)} uses a choice</h3>
+    <form id="f">
+      <label for="note">What did she choose?</label>
+      <input id="note" required placeholder="e.g. Friday takeaway: pizza">
+      <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" id="save">Save</button></div>
+    </form>`);
+  $('#cancel').onclick = closeModal;
+  $('#f').onsubmit = async (ev) => {
+    ev.preventDefault();
+    $('#save').disabled = true;
+    try {
+      await addEvent({ kind: 'choice_spent', child_id: child.id, note: $('#note').value.trim() });
+      closeModal();
+      await loadAll();
+      toast('Choice used');
+    } catch (err) { toast('Could not save: ' + err.message); $('#save').disabled = false; }
+  };
+}
+
+function submitPhotoForm(kind) {
+  const isChore = kind === 'chore';
+  openModal(`<h3>${isChore ? 'Chore done' : 'Room photo'}</h3>
+    <form id="f">
+      ${isChore ? '<label for="note">What did you do?</label><input id="note" required placeholder="e.g. Emptied the dishwasher">' : '<p class="muted">Show the whole room: floor, bed, no dishes, clothes in the basket.</p>'}
+      <label>Photo</label>
+      ${photoPicker('ph', 'Tap to open the camera')}
+      <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" class="good" id="save">Send</button></div>
+    </form>`);
+  const getFile = wirePicker('ph');
+  $('#cancel').onclick = closeModal;
+  $('#f').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const file = getFile();
+    if (!file) return toast('Take a photo first');
+    const btn = $('#save');
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    try {
+      const path = await uploadPhoto(file);
+      await addEvent({
+        kind,
+        child_id: state.me.id,
+        created_by: state.me.id,
+        status: 'pending',
+        note: isChore ? $('#note').value.trim() : null,
+        photo_path: path,
+      });
+      closeModal();
+      await loadAll();
+      toast('Sent to Mum and Dad');
+    } catch (err) { toast('Could not send: ' + err.message); btn.disabled = false; btn.textContent = 'Send'; }
+  };
+}
+
+/* ---------- start ---------- */
+
+(async function start() {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  const cfg = window.APP_CONFIG || {};
+  if (!cfg.url || cfg.url.startsWith('PASTE')) {
+    $('#app').innerHTML = '<div class="card">Setup needed: add your Supabase details to config.js.</div>';
+    return;
+  }
+  sb = window.supabase.createClient(cfg.url, cfg.key);
+  // Refresh when the app comes back to the front, and every minute while open.
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && state.me) loadAll(); });
+  setInterval(() => { if (!document.hidden && state.me && $('#modal').classList.contains('hidden')) loadAll(); }, 60000);
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return renderLogin();
+  await loadAll();
+})();
