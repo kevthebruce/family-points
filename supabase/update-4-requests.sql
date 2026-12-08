@@ -57,9 +57,12 @@ create table if not exists public.requests (
   status text not null default 'open' check (status in ('open', 'on_it', 'done', 'declined', 'cancelled')),
   reply text,                      -- Mum or Dad's message back
   handled_by uuid references public.profiles (id),
+  to_parent uuid references public.profiles (id),  -- if she picked one parent (e.g. "talk to Mum"); empty = either
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.requests add column if not exists to_parent uuid references public.profiles (id);
 
 create index if not exists requests_family_status on public.requests (family_id, status, created_at desc);
 
@@ -77,11 +80,18 @@ create trigger requests_touch before update on public.requests
 
 alter table public.requests enable row level security;
 
--- Parents see every request in their family. Each girl sees only her own.
+-- Parents see requests in their family, except ones a girl addressed only to the other parent.
+-- Each girl sees only her own.
 drop policy if exists "parents see family requests, girls see their own" on public.requests;
 create policy "parents see family requests, girls see their own" on public.requests
   for select to authenticated
-  using (family_id = public.my_family_id() and (public.is_parent() or child_id = auth.uid()));
+  using (
+    family_id = public.my_family_id()
+    and (
+      child_id = auth.uid()
+      or (public.is_parent() and (to_parent is null or to_parent = auth.uid()))
+    )
+  );
 
 -- Girls send requests for themselves only, starting as "open" with no reply.
 drop policy if exists "girls send their own requests" on public.requests;
@@ -95,19 +105,23 @@ create policy "girls send their own requests" on public.requests
     and reply is null
     and handled_by is null
     and char_length(coalesce(note, '')) <= 200
+    and (to_parent is null or exists (
+      select 1 from public.profiles p
+      where p.id = to_parent and p.role = 'parent' and p.family_id = public.my_family_id()
+    ))
   );
 
--- Parents answer, mark done, or tidy up, within their own family.
+-- Parents answer, mark done, or tidy up, within their own family (and only requests meant for them).
 drop policy if exists "parents answer requests" on public.requests;
 create policy "parents answer requests" on public.requests
   for update to authenticated
-  using (family_id = public.my_family_id() and public.is_parent())
-  with check (family_id = public.my_family_id() and public.is_parent());
+  using (family_id = public.my_family_id() and public.is_parent() and (to_parent is null or to_parent = auth.uid()))
+  with check (family_id = public.my_family_id() and public.is_parent() and (to_parent is null or to_parent = auth.uid()));
 
 drop policy if exists "parents delete requests" on public.requests;
 create policy "parents delete requests" on public.requests
   for delete to authenticated
-  using (family_id = public.my_family_id() and public.is_parent());
+  using (family_id = public.my_family_id() and public.is_parent() and (to_parent is null or to_parent = auth.uid()));
 
 -- Girls can't edit requests directly. They get one safe action instead:
 -- "Cancel" her own request while nobody has picked it up yet.

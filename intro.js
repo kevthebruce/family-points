@@ -69,6 +69,7 @@ Answer <strong>It was me</strong> or <strong>Not me</strong> in the app before t
   <li>You'll see when one of us is dealing with it and when it's done. If it can't happen right now, we'll say why or when instead.</li>
   <li>This isn't a chat. Use it for things you genuinely need, so we can keep on top of them and nothing gets forgotten.</li>
   <li>Only you and Mum and Dad can see your requests.</li>
+  <li><strong>Can we talk?</strong> lets you choose Mum, Dad, or either of us. If you pick one, only that person sees it. You don't need a reason. No judgement: we just want to listen.</li>
 </ul>
 
 <h2>Shout-outs</h2>

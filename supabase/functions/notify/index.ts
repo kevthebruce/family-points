@@ -172,7 +172,9 @@ async function onRequest(op: string, r: any, old: any) {
 
   if (op === "INSERT" && r.status === "open") {
     const body = [URGENCY[r.urgency] ?? "", r.note ?? ""].filter(Boolean).join(". ");
-    await send(parents, `Request from ${name(r.child_id)}: ${r.item}`, body || "Tap to see it.", "requests");
+    // If she chose one parent (e.g. "talk to Mum"), only that parent hears about it.
+    const to = r.to_parent && parents.includes(r.to_parent) ? [r.to_parent] : parents;
+    await send(to, `Request from ${name(r.child_id)}: ${r.item}`, body || "Tap to see it.", "requests");
     return;
   }
   if (op !== "UPDATE" || !old) return;

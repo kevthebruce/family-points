@@ -13,7 +13,8 @@ const DEFAULT_REQUEST_OPTIONS = [
   { key: 'buy', icon: '🛒', label: 'I need something bought', ask: 'What do you need?', required: true, placeholder: 'e.g. School socks, size 4' },
   { key: 'school', icon: '📚', label: 'Something for school', ask: 'What is it, and when is it needed?', required: true, placeholder: 'e.g. Sign my trip form by Friday' },
   { key: 'lift', icon: '🚗', label: 'A lift', ask: 'Where to, and when?', required: true, placeholder: 'e.g. To swimming, Saturday 9am' },
-  { key: 'talk', icon: '🗣️', label: 'Can we talk?', ask: 'What about? (optional)', placeholder: 'You can leave this blank' },
+  { key: 'talk', icon: '🗣️', label: 'Can we talk?', chooseParent: true, ask: 'What about? (optional)', placeholder: 'You can leave this blank. Sometimes you just want to talk.',
+    reassure: 'No judgement. We just want to listen.' },
   { key: 'other', icon: '✏️', label: 'Something else', ask: 'What do you need?', required: true },
 ];
 const REQUEST_URGENCY = { today: 'Needed today', soon: 'This week', no_rush: 'No rush' };
@@ -759,6 +760,7 @@ const requestOptions = () => {
   const custom = state.family?.settings?.requestOptions;
   return Array.isArray(custom) && custom.length ? custom : DEFAULT_REQUEST_OPTIONS;
 };
+const parents = () => state.profiles.filter((p) => p.role === 'parent').sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
 const activeRequests = () => state.requests.filter((r) => r.status === 'open' || r.status === 'on_it');
 const RECENT_DAYS = 7;
 const isRecent = (r) => new Date(r.updated_at || r.created_at) > new Date(Date.now() - RECENT_DAYS * DAY);
@@ -791,7 +793,7 @@ function requestLine(r, { forParent }) {
     buttons = `<div class="when"><button class="link" data-cancel-req="${r.id}">Cancel this request</button></div>`;
   }
   return `<div class="item req ${urgent ? 'urgent' : ''}">
-    ${who}<span class="req-item">${esc(r.emoji || '')} ${esc(r.item)}</span>
+    ${who}<span class="req-item">${esc(r.emoji || '')} ${esc(r.item)}</span>${r.to_parent ? ` <span class="muted">· for ${esc(forParent && r.to_parent === state.me.id ? 'you' : nameOf(r.to_parent))}</span>` : ''}
     ${r.note ? `<div>${esc(r.note)}</div>` : ''}
     <div class="when">${requestStatus(r)}${esc(REQUEST_URGENCY[r.urgency] || '')} · ${esc(fmtWhen(r.created_at))}</div>
     ${reply}${buttons}
@@ -868,6 +870,12 @@ function requestForm() {
     <form id="f">
       <label>What do you need?</label>
       <div class="req-grid">${opts.map((o, i) => `<button type="button" class="req-opt" data-opt="${i}"><span class="ic">${esc(o.icon || '')}</span>${esc(o.label)}</button>`).join('')}</div>
+      <div id="who" class="hidden">
+        <label>Who would you like to talk to?</label>
+        <div class="chips">${parents().map((p) => `<button type="button" class="chip" data-to-parent="${esc(p.id)}">${esc(p.name)}</button>`).join('')}
+          <button type="button" class="chip on" data-to-parent="">${esc(parents().map((p) => p.name).join(' or '))}</button></div>
+        <p class="reassure" id="reassure"></p>
+      </div>
       <div id="detail" class="hidden">
         <label for="note" id="note-label">Anything to add? (optional)</label>
         <textarea id="note" maxlength="${REQUEST_NOTE_MAX}"></textarea>
@@ -878,12 +886,18 @@ function requestForm() {
     </form>`);
   let chosen = null;
   let urgency = 'soon';
+  let toParent = '';
+  document.querySelectorAll('[data-to-parent]').forEach((b) => {
+    b.onclick = () => { document.querySelectorAll('[data-to-parent]').forEach((x) => x.classList.remove('on')); b.classList.add('on'); toParent = b.dataset.toParent; };
+  });
   document.querySelectorAll('[data-opt]').forEach((b) => {
     b.onclick = () => {
       document.querySelectorAll('[data-opt]').forEach((x) => x.classList.remove('on'));
       b.classList.add('on');
       chosen = opts[Number(b.dataset.opt)];
       $('#detail').classList.remove('hidden');
+      $('#who').classList.toggle('hidden', !chosen.chooseParent);
+      $('#reassure').textContent = chosen.reassure || '';
       $('#note-label').textContent = chosen.ask || 'Anything to add? (optional)';
       $('#note').placeholder = chosen.placeholder || '';
       $('#note').required = !!chosen.required;
@@ -904,11 +918,12 @@ function requestForm() {
     btn.disabled = true;
     btn.textContent = 'Sending…';
     try {
-      const { error } = await sb.from('requests').insert({ item: chosen.label, emoji: chosen.icon || null, note: note || null, urgency });
+      const to = chosen.chooseParent && toParent ? toParent : null;
+      const { error } = await sb.from('requests').insert({ item: chosen.label, emoji: chosen.icon || null, note: note || null, urgency, to_parent: to });
       if (error) throw error;
       closeModal();
       await loadAll();
-      toast('Sent to Mum and Dad');
+      toast(to ? `Sent to ${nameOf(to)}` : 'Sent to Mum and Dad');
     } catch (err) { toast('Could not send: ' + err.message); btn.disabled = false; btn.textContent = 'Send request'; }
   };
 }

@@ -143,3 +143,5 @@ textarea { min-height: 80px; resize: vertical; }
 .req-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .req-actions button { padding: 8px 12px; font-size: 14px; }
 .hidden { display: none; }
+.reassure { color: var(--good); font-size: 14px; margin: 8px 2px 0; }
+.reassure:empty { display: none; }
