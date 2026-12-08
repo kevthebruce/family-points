@@ -9,11 +9,11 @@ const DAY = 24 * 60 * 60 * 1000;
 // "ask" shows a box for more detail; "required" means she has to fill it in.
 const DEFAULT_REQUEST_OPTIONS = [
   { key: 'sheets', icon: '🛏️', label: 'Change my bed sheets' },
-  { key: 'washing', icon: '🧺', label: 'Do my washing' },
+  { key: 'washing', icon: '🧺', label: 'Do my washing', caption: 'I need my washing done' },
   { key: 'buy', icon: '🛒', label: 'I need something bought', ask: 'What do you need?', required: true, placeholder: 'e.g. School socks, size 4' },
   { key: 'school', icon: '📚', label: 'Something for school', ask: 'What is it, and when is it needed?', required: true, placeholder: 'e.g. Sign my trip form by Friday' },
   { key: 'lift', icon: '🚗', label: 'A lift', ask: 'Where to, and when?', required: true, placeholder: 'e.g. To swimming, Saturday 9am' },
-  { key: 'talk', icon: '🗣️', label: 'Can we talk?', chooseParent: true, ask: 'What about? (optional)', placeholder: 'You can leave this blank. Sometimes you just want to talk.',
+  { key: 'talk', icon: '🗣️', label: 'Can we talk?', caption: 'Can we talk?', chooseParent: true, ask: 'What about? (optional)', placeholder: 'You can leave this blank. Sometimes you just want to talk.',
     reassure: 'No judgement. We just want to listen.' },
   { key: 'other', icon: '✏️', label: 'Something else', ask: 'What do you need?', required: true },
 ];
@@ -213,7 +213,10 @@ async function updateEvent(id, patch) {
   if (error) throw error;
 }
 
-async function shrinkPhoto(file) {
+// Shrinks a photo to 1280px and re-encodes it (which also strips location data).
+// opts.decorate(ctx, width, height) can draw on top, e.g. a caption.
+async function shrinkPhoto(file, opts = {}) {
+  const { decorate } = opts;
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise((resolve, reject) => {
@@ -227,7 +230,9 @@ async function shrinkPhoto(file) {
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(img.naturalWidth * scale);
     canvas.height = Math.round(img.naturalHeight * scale);
-    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    if (decorate) decorate(ctx, canvas.width, canvas.height);
     return await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.72));
   } finally {
     URL.revokeObjectURL(url);
@@ -242,8 +247,8 @@ async function uploadPhoto(file) {
   return path;
 }
 
-async function showPhoto(path) {
-  const { data, error } = await sb.storage.from('photos').createSignedUrl(path, 600);
+async function showPhoto(path, bucket = 'photos') {
+  const { data, error } = await sb.storage.from(bucket).createSignedUrl(path, 600);
   if (error) return toast("Couldn't load photo");
   openModal(`<img class="full" src="${esc(data.signedUrl)}" alt="Photo"><div class="foot"><button class="secondary" id="close">Close</button></div>`);
   $('#close').onclick = closeModal;
@@ -754,6 +759,37 @@ function renderCase() {
   $('#close-no').onclick = () => guard($('#close-no'), async () => { await resolve('Closed with no points'); toast('Closed'); });
 }
 
+/* ---------- Photo captions (text drawn on a photo, Snapchat-style) ---------- */
+
+// Default look. A girl's own style (font, colour, position) can be passed in later.
+const CAPTION_STYLE = { font: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif', weight: 700,
+  color: '#ffffff', band: 'rgba(0, 0, 0, 0.5)', position: 0.68 /* how far down the photo, 0 to 1 */ };
+const captionStyleFor = (profile) => ({ ...CAPTION_STYLE, ...(profile?.caption_style || {}) });
+
+function drawCaption(ctx, w, h, text, style = CAPTION_STYLE) {
+  text = String(text || '').trim();
+  if (!text) return;
+  const size = Math.round(w * 0.06);
+  ctx.font = `${style.weight} ${size}px ${style.font}`;
+  const maxW = w * 0.9;
+  const lines = [];
+  let line = '';
+  for (const word of text.split(/\s+/)) {
+    const test = line ? line + ' ' + word : word;
+    if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = word; } else line = test;
+  }
+  if (line) lines.push(line);
+  const lh = size * 1.3;
+  const bandH = lines.length * lh + size * 0.6;
+  const top = Math.min(h - bandH, Math.max(0, h * style.position - bandH / 2));
+  ctx.fillStyle = style.band;
+  ctx.fillRect(0, top, w, bandH);
+  ctx.fillStyle = style.color;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  lines.forEach((l, i) => ctx.fillText(l, w / 2, top + size * 0.3 + lh * (i + 0.5)));
+}
+
 /* ---------- Requests (girls ask Mum and Dad for things) ---------- */
 
 const requestOptions = () => {
@@ -765,11 +801,13 @@ const activeRequests = () => state.requests.filter((r) => r.status === 'open' ||
 const RECENT_DAYS = 7;
 const isRecent = (r) => new Date(r.updated_at || r.created_at) > new Date(Date.now() - RECENT_DAYS * DAY);
 
+const isTalk = (r) => r.kind === 'talk';
+
 function requestStatus(r) {
   const who = r.handled_by ? nameOf(r.handled_by) : 'Mum or Dad';
   switch (r.status) {
     case 'open': return '<span class="tag pending">Sent</span>';
-    case 'on_it': return `<span class="tag neutral">${esc(who)} is dealing with it</span>`;
+    case 'on_it': return `<span class="tag neutral">${esc(who)} ${isTalk(r) ? 'will come and find you' : 'is dealing with it'}</span>`;
     case 'done': return '<span class="tag good">Done</span>';
     case 'declined': return '<span class="tag neutral">Not this time</span>';
     case 'cancelled': return '<span class="tag neutral">Cancelled</span>';
@@ -782,7 +820,13 @@ function requestLine(r, { forParent }) {
   const urgent = r.urgency === 'today' && (r.status === 'open' || r.status === 'on_it');
   const reply = r.reply ? `<div class="reply">${esc(r.handled_by ? nameOf(r.handled_by) : 'Mum or Dad')}: ${esc(r.reply)}</div>` : '';
   let buttons = '';
-  if (forParent && r.status === 'open') {
+  if (forParent && r.status === 'open' && isTalk(r)) {
+    // A request to talk is never turned down: answer with a time, or go and find her.
+    buttons = `<div class="req-actions"><button class="good" data-req="${r.id}" data-to="on_it">I'll come and find you</button>
+      <button class="secondary" data-req="${r.id}" data-to="note">Suggest a time</button></div>`;
+  } else if (forParent && r.status === 'on_it' && isTalk(r)) {
+    buttons = `<div class="req-actions"><button class="good" data-req="${r.id}" data-to="done">We've talked</button></div>`;
+  } else if (forParent && r.status === 'open') {
     buttons = `<div class="req-actions"><button class="secondary" data-req="${r.id}" data-to="on_it">I'll do it</button>
       <button class="good" data-req="${r.id}" data-to="done">Done</button>
       <button class="secondary" data-req="${r.id}" data-to="declined">Not now</button></div>`;
@@ -795,6 +839,7 @@ function requestLine(r, { forParent }) {
   return `<div class="item req ${urgent ? 'urgent' : ''}">
     ${who}<span class="req-item">${esc(r.emoji || '')} ${esc(r.item)}</span>${r.to_parent ? ` <span class="muted">· for ${esc(forParent && r.to_parent === state.me.id ? 'you' : nameOf(r.to_parent))}</span>` : ''}
     ${r.note ? `<div>${esc(r.note)}</div>` : ''}
+    ${r.photo_path ? `<button class="link" data-req-photo="${esc(r.photo_path)}">📷 See photo</button>` : ''}
     <div class="when">${requestStatus(r)}${esc(REQUEST_URGENCY[r.urgency] || '')} · ${esc(fmtWhen(r.created_at))}</div>
     ${reply}${buttons}
   </div>`;
@@ -842,6 +887,7 @@ function wireRequests() {
   if (ask) ask.onclick = requestForm;
   const all = $('#all-req');
   if (all) all.onclick = () => go('requests');
+  document.querySelectorAll('[data-req-photo]').forEach((b) => { b.onclick = () => showPhoto(b.dataset.reqPhoto, 'request-photos'); });
   document.querySelectorAll('[data-cancel-req]').forEach((b) => {
     b.onclick = () => guard(b, async () => {
       const { error } = await sb.rpc('cancel_my_request', { request_id: Number(b.dataset.cancelReq) });
@@ -857,7 +903,7 @@ function wireRequests() {
       guard(b, async () => {
         const { error } = await sb.from('requests').update({ status: to, handled_by: state.me.id }).eq('id', r.id);
         if (error) throw error;
-        toast(to === 'done' ? `Marked done. ${nameOf(r.child_id)} will be told.` : `${nameOf(r.child_id)} will see you're dealing with it`);
+        toast(to === 'done' ? `Marked done. ${nameOf(r.child_id)} will be told.` : `${nameOf(r.child_id)} will be told`);
       });
     };
   });
@@ -876,6 +922,17 @@ function requestForm() {
           <button type="button" class="chip on" data-to-parent="">${esc(parents().map((p) => p.name).join(' or '))}</button></div>
         <p class="reassure" id="reassure"></p>
       </div>
+      <div id="snap" class="hidden">
+        <label>Add a photo (optional)</label>
+        <label class="photo-pick" for="req-ph"><span id="req-ph-txt">Tap to take a photo</span>
+          <input type="file" id="req-ph" accept="image/*" capture="environment"></label>
+        <canvas id="req-preview" class="snap-preview hidden"></canvas>
+        <div id="cap-wrap" class="hidden">
+          <label for="cap">Words on the photo</label>
+          <input id="cap" maxlength="80">
+          <button type="button" class="link" id="ph-remove">Remove photo</button>
+        </div>
+      </div>
       <div id="detail" class="hidden">
         <label for="note" id="note-label">Anything to add? (optional)</label>
         <textarea id="note" maxlength="${REQUEST_NOTE_MAX}"></textarea>
@@ -887,6 +944,36 @@ function requestForm() {
   let chosen = null;
   let urgency = 'soon';
   let toParent = '';
+  let photo = null;
+  const style = captionStyleFor(state.me);
+  // Live preview: draw the photo and caption into the form's canvas.
+  let previewImg = null;
+  const preview = () => {
+    const c = $('#req-preview');
+    if (!previewImg) { c.classList.add('hidden'); return; }
+    const scale = Math.min(1, 900 / Math.max(previewImg.naturalWidth, previewImg.naturalHeight));
+    c.width = Math.round(previewImg.naturalWidth * scale);
+    c.height = Math.round(previewImg.naturalHeight * scale);
+    const ctx = c.getContext('2d');
+    ctx.drawImage(previewImg, 0, 0, c.width, c.height);
+    drawCaption(ctx, c.width, c.height, $('#cap').value, style);
+    c.classList.remove('hidden');
+  };
+  $('#req-ph').onchange = () => {
+    photo = $('#req-ph').files[0] || null;
+    if (!photo) return;
+    const img = new Image();
+    img.onload = () => { previewImg = img; preview(); };
+    img.src = URL.createObjectURL(photo);
+    if (!$('#cap').value && chosen) $('#cap').value = chosen.caption || chosen.label;
+    $('#cap-wrap').classList.remove('hidden');
+    $('#req-ph-txt').textContent = 'Retake photo';
+  };
+  $('#cap').oninput = preview;
+  $('#ph-remove').onclick = () => {
+    photo = null; previewImg = null; $('#req-ph').value = ''; $('#cap').value = '';
+    $('#cap-wrap').classList.add('hidden'); $('#req-ph-txt').textContent = 'Tap to take a photo'; preview();
+  };
   document.querySelectorAll('[data-to-parent]').forEach((b) => {
     b.onclick = () => { document.querySelectorAll('[data-to-parent]').forEach((x) => x.classList.remove('on')); b.classList.add('on'); toParent = b.dataset.toParent; };
   });
@@ -897,6 +984,8 @@ function requestForm() {
       chosen = opts[Number(b.dataset.opt)];
       $('#detail').classList.remove('hidden');
       $('#who').classList.toggle('hidden', !chosen.chooseParent);
+      $('#snap').classList.remove('hidden');
+      if (photo && !$('#cap').value) { $('#cap').value = chosen.caption || chosen.label; preview(); }
       $('#reassure').textContent = chosen.reassure || '';
       $('#note-label').textContent = chosen.ask || 'Anything to add? (optional)';
       $('#note').placeholder = chosen.placeholder || '';
@@ -919,8 +1008,19 @@ function requestForm() {
     btn.textContent = 'Sending…';
     try {
       const to = chosen.chooseParent && toParent ? toParent : null;
-      const { error } = await sb.from('requests').insert({ item: chosen.label, emoji: chosen.icon || null, note: note || null, urgency, to_parent: to });
-      if (error) throw error;
+      let photoPath = null;
+      if (photo) {
+        const caption = $('#cap').value;
+        const blob = await shrinkPhoto(photo, { decorate: (ctx, w, h) => drawCaption(ctx, w, h, caption, style) });
+        photoPath = `${state.me.family_id}/${state.me.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`;
+        const up = await sb.storage.from('request-photos').upload(photoPath, blob, { contentType: 'image/jpeg' });
+        if (up.error) throw up.error;
+      }
+      const { error } = await sb.from('requests').insert({ kind: chosen.key || null, item: chosen.label, emoji: chosen.icon || null, note: note || null, urgency, to_parent: to, photo_path: photoPath });
+      if (error) {
+        if (photoPath) await sb.storage.from('request-photos').remove([photoPath]); // don't leave an unused photo behind
+        throw error;
+      }
       closeModal();
       await loadAll();
       toast(to ? `Sent to ${nameOf(to)}` : 'Sent to Mum and Dad');
@@ -930,11 +1030,12 @@ function requestForm() {
 
 function requestReplyForm(r, mode) {
   const decline = mode === 'declined';
-  openModal(`<h3>${decline ? 'Not now' : 'Add a note'}: ${esc(r.item)}</h3>
+  const title = decline ? 'Not now' : isTalk(r) ? 'Suggest a time' : 'Add a note';
+  openModal(`<h3>${title}: ${esc(r.item)}</h3>
     <p class="muted">${esc(nameOf(r.child_id))} will get a notification with your note.</p>
     <form id="f">
       <label for="note">${decline ? 'Why not, or when instead? (optional)' : 'Note'}</label>
-      <textarea id="note" maxlength="${REQUEST_NOTE_MAX}" ${decline ? '' : 'required'} placeholder="${decline ? 'e.g. We will go shopping on Saturday' : 'e.g. Will do it after dinner'}">${esc(r.reply || '')}</textarea>
+      <textarea id="note" maxlength="${REQUEST_NOTE_MAX}" ${decline ? '' : 'required'} placeholder="${decline ? 'e.g. We will go shopping on Saturday' : isTalk(r) ? 'e.g. After dinner tonight, just us two' : 'e.g. Will do it after dinner'}">${esc(r.reply || '')}</textarea>
       <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" id="save">${decline ? 'Send' : 'Save note'}</button></div>
     </form>`);
   $('#cancel').onclick = closeModal;

@@ -1,4 +1,5 @@
--- Update 4: requests from the girls to Mum and Dad ("change my sheets", "buy me socks").
+-- Update 4: requests from the girls to Mum and Dad ("change my sheets", "buy me socks"),
+-- with optional photos, plus (further down) personal themes for each girl.
 -- Paste into Supabase > SQL Editor > New query, then Run. Safe to run more than once.
 -- No secret needed: it reuses the notify_push() function from update 3.
 
@@ -50,9 +51,11 @@ create table if not exists public.requests (
   id bigint generated always as identity primary key,
   family_id uuid not null default public.my_family_id() references public.families (id) on delete cascade,
   child_id uuid not null default auth.uid() references public.profiles (id) on delete cascade,
-  item text not null,              -- the button she tapped, e.g. "Change my bed sheets"
+  kind text,                       -- which button, e.g. 'sheets', 'talk' (the app's request list)
+  item text not null,              -- the button's wording, e.g. "Change my bed sheets"
   emoji text,
   note text,                       -- her extra words, e.g. "school socks, size 4"
+  photo_path text,                 -- optional photo (caption drawn on it), in the private request-photos bucket
   urgency text not null default 'soon' check (urgency in ('today', 'soon', 'no_rush')),
   status text not null default 'open' check (status in ('open', 'on_it', 'done', 'declined', 'cancelled')),
   reply text,                      -- Mum or Dad's message back
@@ -63,6 +66,8 @@ create table if not exists public.requests (
 );
 
 alter table public.requests add column if not exists to_parent uuid references public.profiles (id);
+alter table public.requests add column if not exists photo_path text;
+alter table public.requests add column if not exists kind text;
 
 create index if not exists requests_family_status on public.requests (family_id, status, created_at desc);
 
@@ -105,6 +110,7 @@ create policy "girls send their own requests" on public.requests
     and reply is null
     and handled_by is null
     and char_length(coalesce(note, '')) <= 200
+    and (photo_path is null or photo_path like public.my_family_id()::text || '/' || auth.uid()::text || '/%')
     and (to_parent is null or exists (
       select 1 from public.profiles p
       where p.id = to_parent and p.role = 'parent' and p.family_id = public.my_family_id()
@@ -141,7 +147,47 @@ grant execute on function public.cancel_my_request(bigint) to authenticated;
 grant select, insert, update, delete on public.requests to authenticated;
 grant usage, select on all sequences in schema public to authenticated;
 
-/* ---------- 3. Notifications ---------- */
+/* ---------- 3. Request photos (private) ---------- */
+
+-- A separate private bucket. Files are stored as <family>/<girl>/<file>.jpg.
+insert into storage.buckets (id, name, public)
+values ('request-photos', 'request-photos', false)
+on conflict (id) do nothing;
+
+-- A girl can upload only into her own folder.
+drop policy if exists "girls upload request photos" on storage.objects;
+create policy "girls upload request photos" on storage.objects
+  for insert to authenticated
+  with check (
+    bucket_id = 'request-photos'
+    and (storage.foldername(name))[1] = public.my_family_id()::text
+    and (storage.foldername(name))[2] = auth.uid()::text
+  );
+
+-- You can view a request photo if it's yours, or if you can see the request it belongs to
+-- (so a sister can't, and a parent can't see a "talk to Mum" photo meant for the other parent).
+drop policy if exists "view request photos" on storage.objects;
+create policy "view request photos" on storage.objects
+  for select to authenticated
+  using (
+    bucket_id = 'request-photos'
+    and (
+      ((storage.foldername(name))[1] = public.my_family_id()::text and (storage.foldername(name))[2] = auth.uid()::text)
+      or exists (select 1 from public.requests r where r.photo_path = storage.objects.name)
+    )
+  );
+
+-- A girl can delete a photo in her own folder (the app does this if sending fails).
+drop policy if exists "girls delete own request photos" on storage.objects;
+create policy "girls delete own request photos" on storage.objects
+  for delete to authenticated
+  using (
+    bucket_id = 'request-photos'
+    and (storage.foldername(name))[1] = public.my_family_id()::text
+    and (storage.foldername(name))[2] = auth.uid()::text
+  );
+
+/* ---------- 4. Notifications ---------- */
 
 drop trigger if exists notify_requests on public.requests;
 create trigger notify_requests after insert or update on public.requests
@@ -153,19 +199,13 @@ create trigger notify_requests after insert or update on public.requests
 grant usage on schema public to service_role;
 grant select on public.profiles, public.events, public.cases, public.case_answers to service_role;
 grant select, delete on public.push_subscriptions to service_role;
-grant select on public.families, public.requests to service_role;
+grant select on public.families to service_role;
+grant select, delete on public.requests to service_role;
 
-/* ---------- 4. Tidy up ---------- */
+/* ---------- 5. Tidy up ---------- */
 
--- Finished requests are deleted after 90 days, so the app doesn't keep old data for ever.
-select cron.schedule(
-  'family-points-tidy-requests',
-  '30 3 * * *',
-  $cron$
-  delete from public.requests
-  where status in ('done', 'declined', 'cancelled') and updated_at < now() - interval '90 days';
-  $cron$
-);
+-- Finished requests, and their photos, are deleted after 90 days. The notify function does
+-- this in its hourly run at 3am (it can delete the photo files, which plain SQL can't).
 
 -- Check it worked (should show one family and everyone in it):
 select f.name as family, p.name, p.role from public.profiles p join public.families f on f.id = p.family_id order by p.created_at;
