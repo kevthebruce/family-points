@@ -397,6 +397,7 @@ function drawOverlay(ctx, w, h, text, opts) {
   const pad = Math.round(size * 0.9);
   ctx.save();
   ctx.font = `${opts.stamp === 'film' ? '' : '600 '}${size}px ${font.css}`;
+  ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   const tw = ctx.measureText(text).width;
   const boxW = tw + size * 1.2;

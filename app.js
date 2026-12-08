@@ -812,6 +812,7 @@ const captionStyleFor = (profile) => {
 function drawCaption(ctx, w, h, text, style = CAPTION_STYLE) {
   text = String(text || '').trim();
   if (!text) return;
+  ctx.save(); // so the alignment set here doesn't leak into the date stamp drawn afterwards
   const size = Math.round(w * 0.06);
   ctx.font = `${style.weight} ${size}px ${style.font}`;
   const maxW = w * 0.9;
@@ -831,6 +832,7 @@ function drawCaption(ctx, w, h, text, style = CAPTION_STYLE) {
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   lines.forEach((l, i) => ctx.fillText(l, w / 2, top + size * 0.3 + lh * (i + 0.5)));
+  ctx.restore();
 }
 
 /* ---------- Requests (girls ask Mum and Dad for things) ---------- */
