@@ -21,7 +21,7 @@ const REQUEST_URGENCY = { today: 'Needed today', soon: 'This week', no_rush: 'No
 const REQUEST_NOTE_MAX = 200;
 const EMAIL_DOMAIN = (window.APP_CONFIG && window.APP_CONFIG.emailDomain) || '@example.com';
 
-const state = { me: null, family: null, profiles: [], events: [], cases: [], answers: [], requests: [], view: 'home', childId: null, caseId: null, recordsChild: 'all' };
+const state = { me: null, family: null, profiles: [], events: [], cases: [], answers: [], requests: [], themes: [], avatarUrls: {}, view: 'home', childId: null, caseId: null, recordsChild: 'all' };
 let sb = null;
 
 /* ---------- small helpers ---------- */
@@ -187,6 +187,8 @@ async function loadAll() {
   state.requests = r.error ? [] : r.data;
   state.family = f.error ? null : (f.data[0] || null);
   state.me = state.profiles.find((x) => x.id === user.id) || null;
+  await loadThemes(); // personal.js: colours, pictures, stamp style
+  applyMyTheme();
   if (state.me && !loadAll.didInit) {
     loadAll.didInit = true;
     refreshSubscription();
@@ -213,7 +215,7 @@ async function updateEvent(id, patch) {
   if (error) throw error;
 }
 
-async function shrinkPhoto(file) {
+async function shrinkPhoto(file, { stamp = false } = {}) {
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise((resolve, reject) => {
@@ -227,15 +229,18 @@ async function shrinkPhoto(file) {
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(img.naturalWidth * scale);
     canvas.height = Math.round(img.naturalHeight * scale);
-    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    // Date stamp in her chosen style. Always the real time now, so it can't be faked.
+    if (stamp) drawStamp(ctx, canvas.width, canvas.height, new Date(), myStamp());
     return await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.72));
   } finally {
     URL.revokeObjectURL(url);
   }
 }
 
-async function uploadPhoto(file) {
-  const blob = await shrinkPhoto(file);
+async function uploadPhoto(file, opts) {
+  const blob = await shrinkPhoto(file, opts);
   const path = `${state.me.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`;
   const { error } = await sb.storage.from('photos').upload(path, blob, { contentType: 'image/jpeg' });
   if (error) throw error;
@@ -281,7 +286,7 @@ function renderLogin() {
 function header(title) {
   return `<header class="top">
     <div>${state.view !== 'home' ? '<button class="link" id="back">‹ Back</button>' : ''}<h1>${esc(title)}</h1></div>
-    <div class="center"><div class="who">${esc(state.me.name)}</div><button class="link" id="refresh">Refresh</button> · <button class="link" id="about">How it works</button></div>
+    <div class="center"><div class="who">${avatarHtml(state.me, 'sm')} ${esc(state.me.name)}</div><button class="link" id="refresh">Refresh</button> · <button class="link" id="about">How it works</button></div>
   </header>`;
 }
 
@@ -314,8 +319,8 @@ function childCard(child, { tappable, hideMoney = false }) {
   else if (lock?.justEnded && isParent()) banner = `<div class="banner warn">Lockdown ended. Turn Downtime off in Screen Time.</div>`;
   const room = roomStatusThisWeek(child.id);
   const roomTxt = room ? { pending: 'Room: waiting for check', passed: 'Room: passed ✓', failed: 'Room: failed' }[room.status] || '' : '';
-  return `<div class="card ${tappable ? 'tap' : ''}" data-child="${esc(child.id)}">
-    <div class="row"><span class="name">${esc(child.name)}</span><span class="dots" title="${pts} point(s) this week">${dots}</span></div>
+  return `<div class="card kid ${tappable ? 'tap' : ''}" data-child="${esc(child.id)}" style="--accent:${accentOf(child.id).color}">
+    <div class="row"><span class="name">${avatarHtml(child)} ${esc(child.name)}</span><span class="dots" title="${pts} point(s) this week">${dots}</span></div>
     <div class="meta"><span>${pts} point${pts === 1 ? '' : 's'} this week</span><span>Choices: ${ch.banked}</span>${hideMoney ? '' : `<span>Pocket money: ${money(balanceFor(child.id))}</span>`}${roomTxt ? `<span>${esc(roomTxt)}</span>` : ''}</div>
     ${banner}
   </div>`;
@@ -346,7 +351,8 @@ function eventLine(e, { showChild, undo = false }) {
   const cancelled = e.status === 'cancelled';
   if (cancelled) tag = '<span class="tag neutral">Cancelled</span>' + tag;
   const undoBtn = undo && !cancelled ? ` · <button class="link" data-undo="${e.id}">Cancel</button>` : '';
-  return `<div class="item ${cancelled ? 'cancelled' : ''}">${who}${tag}${esc(text)}${photo}<div class="when">${esc(fmtWhen(e.created_at))}${by}${undoBtn}</div></div>`;
+  const said = e.review_note ? `<div class="said">${esc(e.reviewed_by ? nameOf(e.reviewed_by) : 'Mum or Dad')}: ${esc(e.review_note)}</div>` : '';
+  return `<div class="item ${cancelled ? 'cancelled' : ''}">${who}${tag}${esc(text)}${photo}${said}<div class="when">${esc(fmtWhen(e.created_at))}${by}${undoBtn}</div></div>`;
 }
 
 function wirePhotos(root = document) {
@@ -369,6 +375,8 @@ function render() {
   } catch (e) { /* storage unavailable: skip first-run intro */ }
   if (state.view === 'about') return renderAbout();
   if (state.view === 'requests') return renderRequests();
+  if (state.view === 'theme') return renderTheme();
+  if (state.view === 'myroom') return renderMyRoom();
   if (state.view === 'child' && isParent()) return renderChild();
   if (state.view === 'review' && isParent()) return renderReview();
   if (state.view === 'records' && isParent()) return renderRecords();
@@ -398,7 +406,7 @@ function renderParentHome() {
     ${leaderboard()}
     <h2>Recent</h2>
     <div class="card feed">${state.events.slice(0, 25).map((e) => eventLine(e, { showChild: true })).join('') || '<p class="muted">Nothing yet.</p>'}</div>
-    <div class="center"><button class="link" id="out">Sign out</button></div>`;
+    <div class="center"><button class="link" id="theme">🎨 Make it yours</button> · <button class="link" id="out">Sign out</button></div>`;
   wireHeader();
   wirePhotos();
   document.querySelectorAll('[data-child]').forEach((el) => { el.onclick = () => go('child', { childId: el.dataset.child }); });
@@ -409,6 +417,7 @@ function renderParentHome() {
   $('#go-records').onclick = () => go('records');
   wireRequests();
   document.querySelectorAll('[data-case]').forEach((el) => { el.onclick = () => go('case', { caseId: el.dataset.case }); });
+  $('#theme').onclick = () => { state.themeDraft = null; go('theme'); };
   $('#out').onclick = signOut;
 }
 
@@ -419,6 +428,7 @@ function renderChild() {
   const history = state.events.filter((e) => e.child_id === child.id);
   $('#app').innerHTML = `${header(child.name)}
     ${childCard(child, { tappable: false })}
+    ${streakCard(child, { own: false })}
     <div class="actions">
       <button class="bad" id="a-point">Give a point</button>
       <button class="good" id="a-shout">Shout-out</button>
@@ -426,8 +436,17 @@ function renderChild() {
       <button class="secondary" id="a-choice" ${ch.banked ? '' : 'disabled'}>Use a choice</button>
     </div>
     <h2>History</h2>
-    <div class="card feed">${history.map((e) => eventLine(e, { showChild: false, undo: true })).join('') || '<p class="muted">Nothing yet.</p>'}</div>`;
+    <div class="card feed">${history.map((e) => eventLine(e, { showChild: false, undo: true })).join('') || '<p class="muted">Nothing yet.</p>'}</div>
+    ${themeOf(child.id).photo_path ? `<div class="center"><button class="link" id="rm-avatar">Remove ${esc(child.name)}'s profile photo</button></div>` : ''}`;
   wireHeader();
+  const rm = $('#rm-avatar');
+  if (rm) rm.onclick = () => guard(rm, async () => {
+    const t = themeOf(child.id);
+    const { error } = await sb.from('personal_themes').update({ avatar: t.icon ? 'icon' : 'initial', photo_path: null }).eq('profile_id', child.id);
+    if (error) throw error;
+    await sb.storage.from('photos').remove([t.photo_path]);
+    toast('Profile photo removed');
+  });
   wirePhotos();
   document.querySelectorAll('[data-undo]').forEach((b) => {
     b.onclick = () => {
@@ -478,20 +497,26 @@ function renderChildHome() {
       </div>`;
     }).join('')}
     ${childCard(me, { tappable: false })}
+    ${streakCard(me, { own: true })}
     ${childRequestsSection()}
     <div class="actions">
       <button class="good" id="c-chore">📷 Chore done</button>
       <button id="c-room">📷 Room photo</button>
     </div>
     <p class="muted center">${esc(roomNote)}</p>
+    ${myRoomSection()}
     ${sisters.length ? `<h2>Sisters this week</h2>${sisters.map((c) => childCard(c, { tappable: false, hideMoney: true })).join('')}` : ''}
     ${leaderboard()}
     <h2>Your history</h2>
     <div class="card feed">${mine.map((e) => eventLine(e, { showChild: false })).join('') || '<p class="muted">Nothing yet.</p>'}</div>
-    <div class="center"><button class="link" id="out">Sign out</button></div>`;
+    <div class="center"><button class="link" id="theme">🎨 Make it yours</button> · <button class="link" id="out">Sign out</button></div>`;
   wireHeader();
   wirePhotos();
   wireNotifyCard();
+  wireGallery(myRoomPhotos(me.id).slice(0, 6));
+  const myRoom = $('#my-room');
+  if (myRoom) myRoom.onclick = () => go('myroom');
+  $('#theme').onclick = () => { state.themeDraft = null; go('theme'); };
   document.querySelectorAll('[data-ans]').forEach((b) => {
     b.onclick = () => guard(b, async () => {
       const { error } = await sb.from('case_answers').insert({ case_id: Number(b.dataset.c), child_id: me.id, answer: b.dataset.ans });
@@ -500,8 +525,8 @@ function renderChildHome() {
     });
   });
   wireRequests();
-  $('#c-chore').onclick = () => submitPhotoForm('chore');
-  $('#c-room').onclick = () => submitPhotoForm('room');
+  $('#c-chore').onclick = () => quickCamera('chore');
+  $('#c-room').onclick = () => quickCamera('room');
   $('#out').onclick = signOut;
 }
 
@@ -516,6 +541,8 @@ function renderReview() {
       <div class="row"><span class="name">${esc(nameOf(e.child_id))}</span><span class="muted">${esc(fmtWhen(e.created_at))}</span></div>
       <div>${e.kind === 'chore' ? esc(e.note || 'Chore done') : 'Room photo'}</div>
       <div class="ph muted">Loading photo…</div>
+      <div class="chips quick-notes">${REVIEW_QUICK_NOTES.map((n) => `<button type="button" class="chip" data-qn="${esc(n)}">${esc(n)}</button>`).join('')}</div>
+      <input class="review-note" maxlength="${REVIEW_NOTE_MAX}" placeholder="A short note for ${esc(nameOf(e.child_id))} (optional)">
       ${e.kind === 'chore'
         ? `<div class="actions three"><button class="secondary" data-amt="0">£0</button><button class="good" data-amt="1">£1</button><button class="good" data-amt="2">£2</button></div>
            <div class="actions" style="grid-template-columns:1fr"><button class="link" data-reject>Not approved</button></div>`
@@ -537,20 +564,26 @@ function renderReview() {
       if (data) { const img = document.createElement('img'); img.src = data.signedUrl; img.alt = 'Photo'; ph.replaceWith(img); }
       else ph.textContent = 'Photo unavailable';
     }
-    const reviewed = { reviewed_by: state.me.id, reviewed_at: new Date().toISOString() };
+    const noteBox = card.querySelector('.review-note');
+    card.querySelectorAll('[data-qn]').forEach((b) => { b.onclick = () => { noteBox.value = b.dataset.qn; }; });
+    // Only send review_note when there is one, so this still works before update 5 is run.
+    const reviewed = () => {
+      const note = noteBox.value.trim();
+      return { reviewed_by: state.me.id, reviewed_at: new Date().toISOString(), ...(note ? { review_note: note } : {}) };
+    };
     card.querySelectorAll('[data-amt]').forEach((b) => {
       b.onclick = () => guard(b, async () => {
-        await updateEvent(e.id, { status: 'approved', amount: Number(b.dataset.amt), ...reviewed });
+        await updateEvent(e.id, { status: 'approved', amount: Number(b.dataset.amt), ...reviewed() });
         toast(Number(b.dataset.amt) ? `Approved, ${money(Number(b.dataset.amt))} added` : 'Approved, thanks noted');
       });
     });
     const rej = card.querySelector('[data-reject]');
-    if (rej) rej.onclick = () => guard(rej, async () => { await updateEvent(e.id, { status: 'rejected', ...reviewed }); });
+    if (rej) rej.onclick = () => guard(rej, async () => { await updateEvent(e.id, { status: 'rejected', ...reviewed() }); });
     const pass = card.querySelector('[data-pass]');
-    if (pass) pass.onclick = () => guard(pass, async () => { await updateEvent(e.id, { status: 'passed', ...reviewed }); toast('Room passed'); });
+    if (pass) pass.onclick = () => guard(pass, async () => { await updateEvent(e.id, { status: 'passed', ...reviewed() }); toast('Room passed'); });
     const fail = card.querySelector('[data-fail]');
     if (fail) fail.onclick = () => guard(fail, async () => {
-      await updateEvent(e.id, { status: 'failed', ...reviewed });
+      await updateEvent(e.id, { status: 'failed', ...reviewed() });
       await givePoint(e.child_id, 'Room inspection failed', 'Room not up to standard', e.photo_path);
     });
   });
@@ -1065,18 +1098,24 @@ function photoPicker(id, label) {
     <input type="file" id="${id}" accept="image/*" capture="environment"></label>`;
 }
 
-function wirePicker(id) {
+function wirePicker(id, presetFile = null) {
   const input = $('#' + id);
-  input.onchange = () => {
-    const f = input.files[0];
-    if (!f) return;
+  let current = presetFile;
+  const show = (f) => {
     const holder = $('#' + id + '-txt');
     holder.innerHTML = '';
     const img = document.createElement('img');
     img.src = URL.createObjectURL(f);
     holder.appendChild(img);
   };
-  return () => input.files[0] || null;
+  if (presetFile) show(presetFile);
+  input.onchange = () => {
+    const f = input.files[0];
+    if (!f) return;
+    current = f;
+    show(f);
+  };
+  return () => current;
 }
 
 async function givePoint(childId, category, note, photoPath) {
@@ -1220,16 +1259,18 @@ function choiceForm(child) {
   };
 }
 
-function submitPhotoForm(kind) {
+// presetFile: the photo she's just taken with the camera-first buttons. She can still retake it here.
+function submitPhotoForm(kind, presetFile = null) {
   const isChore = kind === 'chore';
   openModal(`<h3>${isChore ? 'Chore done' : 'Room photo'}</h3>
     <form id="f">
       ${isChore ? '<label for="note">What did you do?</label><input id="note" required placeholder="e.g. Emptied the dishwasher">' : '<p class="muted">Show the whole room: floor, bed, no dishes, clothes in the basket.</p>'}
       <label>Photo</label>
       ${photoPicker('ph', 'Tap to open the camera')}
+      ${myStamp().stamp === 'off' ? '' : `<p class="muted">The date and time are added when you send it.${presetFile ? ' Tap the photo to retake it.' : ''}</p>`}
       <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" class="good" id="save">Send</button></div>
     </form>`);
-  const getFile = wirePicker('ph');
+  const getFile = wirePicker('ph', presetFile);
   $('#cancel').onclick = closeModal;
   $('#f').onsubmit = async (ev) => {
     ev.preventDefault();
@@ -1239,7 +1280,7 @@ function submitPhotoForm(kind) {
     btn.disabled = true;
     btn.textContent = 'Sending…';
     try {
-      const path = await uploadPhoto(file);
+      const path = await uploadPhoto(file, { stamp: true });
       await addEvent({
         kind,
         child_id: state.me.id,
@@ -1253,6 +1294,20 @@ function submitPhotoForm(kind) {
       toast('Sent to Mum and Dad');
     } catch (err) { toast('Could not send: ' + err.message); btn.disabled = false; btn.textContent = 'Send'; }
   };
+}
+
+// Camera first: tap the button, take the photo, then check it and send.
+// The file input lives outside #app so a refresh while the camera is open can't remove it.
+function quickCamera(kind) {
+  let cam = document.getElementById('quick-cam');
+  if (!cam) {
+    cam = document.createElement('input');
+    Object.assign(cam, { type: 'file', id: 'quick-cam', accept: 'image/*', className: 'hidden' });
+    cam.setAttribute('capture', 'environment');
+    document.body.appendChild(cam);
+  }
+  cam.onchange = () => { const f = cam.files[0]; cam.value = ''; if (f) submitPhotoForm(kind, f); };
+  cam.click();
 }
 
 /* ---------- start ---------- */

@@ -139,15 +139,17 @@ async function onChange(table: string, op: string, r: any, old: any) {
   }
 
   if (table === "events" && op === "UPDATE" && old && old.status === "pending" && r.status !== old.status) {
+    // A short note from Mum or Dad (update 5), e.g. "Looks great, thank you". Shown instead of the stock wording.
+    const said = r.review_note ? `${name(r.reviewed_by)}: ${r.review_note}` : "";
     if (r.kind === "chore" && r.status === "approved") {
       const amt = Number(r.amount || 0);
-      await send([r.child_id], amt > 0 ? `Chore approved: ${money(amt)} added` : "Chore approved", amt > 0 ? (r.note || "Nice work") : `Thanks for: ${r.note || "your chore"}`);
+      await send([r.child_id], amt > 0 ? `Chore approved: ${money(amt)} added` : "Chore approved", said || (amt > 0 ? (r.note || "Nice work") : `Thanks for: ${r.note || "your chore"}`));
     } else if (r.kind === "chore" && r.status === "rejected") {
-      await send([r.child_id], "Chore not approved", r.note || "Ask Mum or Dad why");
+      await send([r.child_id], "Chore not approved", said || r.note || "Ask Mum or Dad why");
     } else if (r.kind === "room" && r.status === "passed") {
-      await send([r.child_id], "Room check passed ✓", "Nice one. See you next Sunday.");
+      await send([r.child_id], "Room check passed ✓", said || "Nice one. See you next Sunday.");
     } else if (r.kind === "room" && r.status === "failed") {
-      await send([r.child_id], "Room check failed", "Your room wasn't up to standard.");
+      await send([r.child_id], "Room check failed", said || "Your room wasn't up to standard.");
     }
   }
 
