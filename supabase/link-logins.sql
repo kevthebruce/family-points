@@ -11,5 +11,8 @@ select
 from auth.users
 on conflict (id) do nothing;
 
+-- If update 4 has already been run, put any new people into the family too:
+-- update public.profiles set family_id = (select id from public.families order by created_at limit 1) where family_id is null;
+
 -- Check the result:
 select name, role from public.profiles order by created_at;

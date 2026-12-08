@@ -58,9 +58,10 @@ const money = (n: number) => (n < 0 ? "-£" : "£") + Math.abs(n).toFixed(2);
 
 /* ---------- people and sending ---------- */
 
-type Profile = { id: string; name: string; role: string };
+type Profile = { id: string; name: string; role: string; family_id?: string | null };
 async function profiles(): Promise<Profile[]> {
-  const { data } = await db.from("profiles").select("id,name,role");
+  // "*" so this keeps working whether or not update 4 (family_id) has been run.
+  const { data } = await db.from("profiles").select("*");
   return data ?? [];
 }
 
@@ -138,15 +139,17 @@ async function onChange(table: string, op: string, r: any, old: any) {
   }
 
   if (table === "events" && op === "UPDATE" && old && old.status === "pending" && r.status !== old.status) {
+    // A short note from Mum or Dad (update 4, section 8), e.g. "Looks great, thank you". Shown instead of the stock wording.
+    const said = r.review_note ? `${name(r.reviewed_by)}: ${r.review_note}` : "";
     if (r.kind === "chore" && r.status === "approved") {
       const amt = Number(r.amount || 0);
-      await send([r.child_id], amt > 0 ? `Chore approved: ${money(amt)} added` : "Chore approved", amt > 0 ? (r.note || "Nice work") : `Thanks for: ${r.note || "your chore"}`);
+      await send([r.child_id], amt > 0 ? `Chore approved: ${money(amt)} added` : "Chore approved", said || (amt > 0 ? (r.note || "Nice work") : `Thanks for: ${r.note || "your chore"}`));
     } else if (r.kind === "chore" && r.status === "rejected") {
-      await send([r.child_id], "Chore not approved", r.note || "Ask Mum or Dad why");
+      await send([r.child_id], "Chore not approved", said || r.note || "Ask Mum or Dad why");
     } else if (r.kind === "room" && r.status === "passed") {
-      await send([r.child_id], "Room check passed ✓", "Nice one. See you next Sunday.");
+      await send([r.child_id], "Room check passed ✓", said || "Nice one. See you next Sunday.");
     } else if (r.kind === "room" && r.status === "failed") {
-      await send([r.child_id], "Room check failed", "Your room wasn't up to standard.");
+      await send([r.child_id], "Room check failed", said || "Your room wasn't up to standard.");
     }
   }
 
@@ -160,6 +163,50 @@ async function onChange(table: string, op: string, r: any, old: any) {
   }
 }
 
+const URGENCY: Record<string, string> = { today: "Needed today", soon: "This week", no_rush: "No rush" };
+
+// Requests from the girls. Only people in the same family hear about them.
+// deno-lint-ignore no-explicit-any
+async function onRequest(op: string, r: any, old: any) {
+  const people = (await profiles()).filter((p) => !r.family_id || p.family_id === r.family_id);
+  const name = (id: string) => people.find((p) => p.id === id)?.name ?? "Mum or Dad";
+  const parents = people.filter((p) => p.role === "parent").map((p) => p.id);
+
+  if (op === "INSERT" && r.status === "open") {
+    const body = [URGENCY[r.urgency] ?? "", r.note ?? "", r.photo_path ? "Photo attached" : ""].filter(Boolean).join(". ");
+    // If she chose one parent (e.g. "talk to Mum"), only that parent hears about it.
+    const to = r.to_parent && parents.includes(r.to_parent) ? [r.to_parent] : parents;
+    await send(to, `Request from ${name(r.child_id)}: ${r.item}`, body || "Tap to see it.", "requests");
+    return;
+  }
+  if (op !== "UPDATE" || !old) return;
+  const by = name(r.handled_by);
+  if (r.status !== old.status) {
+    const talk = r.kind === "talk";
+    if (r.status === "on_it") await send([r.child_id], talk ? `${by} will come and find you` : `${by} is dealing with it`, r.item, "requests");
+    else if (r.status === "done" && !talk) await send([r.child_id], `Done: ${r.item}`, r.reply || `${by} has sorted this.`, "requests");
+    else if (r.status === "declined") await send([r.child_id], `Not this time: ${r.item}`, r.reply || `Talk to ${by} about it.`, "requests");
+  } else if (r.reply && r.reply !== old.reply && r.status !== "cancelled") {
+    await send([r.child_id], r.kind === "talk" ? `${by} would love to talk` : `Note from ${by}`, r.kind === "talk" ? r.reply : `${r.item}: ${r.reply}`, "requests");
+  }
+}
+
+// Finished requests and their photos are deleted after this many days.
+const REQUEST_KEEP_DAYS = 90;
+async function tidyRequests() {
+  const cutoff = new Date(Date.now() - REQUEST_KEEP_DAYS * 864e5).toISOString();
+  const { data, error } = await db.from("requests").select("id,photo_path")
+    .in("status", ["done", "declined", "cancelled"]).lt("updated_at", cutoff).limit(500);
+  if (error || !data?.length) return;
+  const photos = data.map((r) => r.photo_path).filter(Boolean);
+  if (photos.length) {
+    const { error: e } = await db.storage.from("request-photos").remove(photos);
+    if (e) { console.error("could not delete old request photos:", e.message); return; }
+  }
+  await db.from("requests").delete().in("id", data.map((r) => r.id));
+  console.log(`tidied ${data.length} old request(s), ${photos.length} photo(s)`);
+}
+
 // Runs every hour: Sunday 11am room reminder, and "lockdown over" reminders.
 async function tick() {
   const now = new Date();
@@ -167,6 +214,8 @@ async function tick() {
   const people = await profiles();
   const parents = people.filter((x) => x.role === "parent").map((x) => x.id);
   const kids = people.filter((x) => x.role === "child");
+
+  if (p.h === 3) await tidyRequests();
 
   if (p.wd === 0 && p.h === 11) {
     await send(kids.map((k) => k.id), "Room check today 📷", "Send your room photo in the app by 3:30pm.");
@@ -191,6 +240,7 @@ Deno.serve(async (req) => {
       const results = await send([body.user_id], "Test notification", "Notifications are working 🎉");
       return new Response(JSON.stringify({ adminKey: serviceKey() ? "found" : "missing", results }), { headers: { "Content-Type": "application/json" } });
     }
+    else if (body.table === "requests") await onRequest(body.op, body.record, body.old);
     else await onChange(body.table, body.op, body.record, body.old);
     return new Response("ok");
   } catch (err) {
