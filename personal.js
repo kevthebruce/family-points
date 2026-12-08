@@ -278,7 +278,7 @@ function renderTheme() {
 
     <h2>Date stamp on your photos</h2>
     <div class="card">
-      <canvas id="stamp-preview" class="stamp-preview" width="640" height="420"></canvas>
+      <canvas id="stamp-preview" class="stamp-preview" width="360" height="480"></canvas>
       <label>Style</label><div class="chips">${chips('stamp', STAMP_STYLES, draft.stamp)}</div>
       ${draft.stamp === 'off' ? '' : `
       <label>Font</label>
@@ -396,7 +396,7 @@ function drawOverlay(ctx, w, h, text, opts) {
   const size = Math.max(14, Math.round(Math.min(w, h) * 0.045 * (opts.scale || 1)));
   const pad = Math.round(size * 0.9);
   ctx.save();
-  ctx.font = `${opts.stamp === 'film' ? '' : '600 '}${size}px ${font.css}`;
+  ctx.font = `${opts.stamp === 'film' ? '700' : '600'} ${size}px ${font.css}`;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   const tw = ctx.measureText(text).width;
@@ -420,9 +420,11 @@ function drawOverlay(ctx, w, h, text, opts) {
     ctx.globalAlpha = 1;
     ctx.fillStyle = '#fff';
   } else if (opts.stamp === 'film') {
-    ctx.fillStyle = '#ff9a2e';
-    ctx.shadowColor = 'rgba(255, 120, 0, 0.8)';
-    ctx.shadowBlur = size * 0.35;
+    // Old-camera orange. A soft dark edge keeps it readable on light walls and bedding.
+    ctx.fillStyle = '#ff8c1a';
+    ctx.shadowColor = 'rgba(70, 25, 0, 0.75)';
+    ctx.shadowBlur = size * 0.25;
+    ctx.shadowOffsetY = size * 0.04;
   } else {
     ctx.fillStyle = '#fff';
     ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
@@ -443,7 +445,7 @@ function drawStampPreview(draft) {
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, c.width, c.height);
   ctx.fillStyle = 'rgba(255,255,255,0.35)';
-  ctx.font = '600 22px -apple-system, sans-serif';
+  ctx.font = '600 20px -apple-system, sans-serif';
   ctx.textAlign = 'center';
   ctx.fillText('Your photo', c.width / 2, c.height / 2);
   ctx.textAlign = 'start';

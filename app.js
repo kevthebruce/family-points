@@ -805,7 +805,7 @@ const captionStyleFor = (profile) => {
     font: font.css,
     weight: font.key === 'system' ? 700 : 600,
     band: s.stamp === 'label' ? hexToRgba(s.color, 0.82) : CAPTION_STYLE.band,
-    color: s.stamp === 'film' ? '#ff9a2e' : '#ffffff',
+    color: s.stamp === 'film' ? '#ff8c1a' : '#ffffff',
   };
 };
 
