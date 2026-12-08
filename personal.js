@@ -62,6 +62,11 @@ function tint(hex, amount) {
   return '#' + [n >> 16, (n >> 8) & 255, n & 255].map(mix).map((c) => c.toString(16).padStart(2, '0')).join('');
 }
 
+function hexToRgba(hex, alpha) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
 function stampText(date, format) {
   const d = new Date(date);
   if (format === 'long') {
@@ -128,7 +133,7 @@ const accentOf = (id) => accentByKey(themeOf(id).accent);
 
 async function loadThemes() {
   const t = await sb.from('personal_themes').select('*');
-  state.themes = t.error ? [] : t.data; // tolerate the table not existing yet (before update 5)
+  state.themes = t.error ? [] : t.data; // tolerate the table not existing yet (before update 4)
   state.avatarUrls = state.avatarUrls || {};
   const now = Date.now();
   const need = state.themes
@@ -228,7 +233,7 @@ function renderMyRoom() {
   const list = myRoomPhotos(state.me.id);
   $('#app').innerHTML = `${header('My room over time')}
     <p class="muted">Every room photo you've sent, newest first. They stay private to the family.</p>
-    <div class="card">${roomGallery(list) || '<p class="muted">No room photos yet.</p>'}</div>`;
+    <div class="card">${list.length ? roomGallery(list) : '<p class="muted">No room photos yet.</p>'}</div>`;
   wireHeader();
   wireGallery(list);
 }
@@ -243,7 +248,6 @@ function renderTheme() {
     stamp: t.stamp || 'label', stamp_font: t.stamp_font || 'system', stamp_format: t.stamp_format || 'short', stamp_corner: t.stamp_corner || 'bottom_left',
   });
   const a = accentByKey(draft.accent);
-  const font = STAMP_FONTS.find((f) => f.key === draft.stamp_font) || STAMP_FONTS[0];
   // Preview uses the draft, not what's saved.
   const saved = state.themes;
   state.themes = [...(saved || []).filter((x) => x.profile_id !== me.id), { ...t, ...draft, profile_id: me.id }];
@@ -287,7 +291,7 @@ function renderTheme() {
 
     <div class="actions"><button class="secondary" id="t-cancel">Cancel</button><button id="t-save">Save</button></div>`;
   wireHeader();
-  drawStampPreview(draft, font);
+  drawStampPreview(draft);
   const set = (k, v) => { draft[k] = v; renderTheme(); };
   document.querySelectorAll('[data-accent]').forEach((b) => { b.onclick = () => set('accent', b.dataset.accent); });
   document.querySelectorAll('[data-avatar]').forEach((b) => { b.onclick = () => set('avatar', b.dataset.avatar); });
@@ -368,11 +372,12 @@ async function loadImage(file) {
 
 /* ---------- date stamp ---------- */
 
-function myStamp() {
-  const t = themeOf(state.me?.id);
+// Someone's stamp and caption style (the signed-in person by default), with defaults before they've chosen.
+function myStamp(profileId = state.me?.id) {
+  const t = themeOf(profileId);
   return {
     stamp: t.stamp || 'label', stamp_font: t.stamp_font || 'system', stamp_format: t.stamp_format || 'short',
-    stamp_corner: t.stamp_corner || 'bottom_left', color: accentOf(state.me?.id).color,
+    stamp_corner: t.stamp_corner || 'bottom_left', color: accentOf(profileId).color,
   };
 }
 
@@ -382,7 +387,7 @@ function drawStamp(ctx, w, h, date, opts) {
   drawOverlay(ctx, w, h, stampText(date, opts.stamp_format), opts);
 }
 
-// Shared text overlay for any photo (date stamp, request captions). Uses her style choices:
+// Text in a small label in one corner of a photo, in her style choices (used for the date stamp):
 // opts = { stamp: 'label'|'plain'|'film', stamp_font, stamp_corner, color, scale (optional, default 1) }.
 // myStamp() gives the signed-in person's choices.
 function drawOverlay(ctx, w, h, text, opts) {

@@ -139,7 +139,7 @@ async function onChange(table: string, op: string, r: any, old: any) {
   }
 
   if (table === "events" && op === "UPDATE" && old && old.status === "pending" && r.status !== old.status) {
-    // A short note from Mum or Dad (update 5), e.g. "Looks great, thank you". Shown instead of the stock wording.
+    // A short note from Mum or Dad (update 4, section 8), e.g. "Looks great, thank you". Shown instead of the stock wording.
     const said = r.review_note ? `${name(r.reviewed_by)}: ${r.review_note}` : "";
     if (r.kind === "chore" && r.status === "approved") {
       const amt = Number(r.amount || 0);
@@ -168,12 +168,12 @@ const URGENCY: Record<string, string> = { today: "Needed today", soon: "This wee
 // Requests from the girls. Only people in the same family hear about them.
 // deno-lint-ignore no-explicit-any
 async function onRequest(op: string, r: any, old: any) {
-  const people = (await profiles()).filter((p) => !r.family_id || !p.family_id || p.family_id === r.family_id);
+  const people = (await profiles()).filter((p) => !r.family_id || p.family_id === r.family_id);
   const name = (id: string) => people.find((p) => p.id === id)?.name ?? "Mum or Dad";
   const parents = people.filter((p) => p.role === "parent").map((p) => p.id);
 
   if (op === "INSERT" && r.status === "open") {
-    const body = [URGENCY[r.urgency] ?? "", r.note ?? ""].filter(Boolean).join(". ");
+    const body = [URGENCY[r.urgency] ?? "", r.note ?? "", r.photo_path ? "Photo attached" : ""].filter(Boolean).join(". ");
     // If she chose one parent (e.g. "talk to Mum"), only that parent hears about it.
     const to = r.to_parent && parents.includes(r.to_parent) ? [r.to_parent] : parents;
     await send(to, `Request from ${name(r.child_id)}: ${r.item}`, body || "Tap to see it.", "requests");
@@ -182,12 +182,29 @@ async function onRequest(op: string, r: any, old: any) {
   if (op !== "UPDATE" || !old) return;
   const by = name(r.handled_by);
   if (r.status !== old.status) {
-    if (r.status === "on_it") await send([r.child_id], `${by} is dealing with it`, r.item, "requests");
-    else if (r.status === "done") await send([r.child_id], `Done: ${r.item}`, r.reply || `${by} has sorted this.`, "requests");
+    const talk = r.kind === "talk";
+    if (r.status === "on_it") await send([r.child_id], talk ? `${by} will come and find you` : `${by} is dealing with it`, r.item, "requests");
+    else if (r.status === "done" && !talk) await send([r.child_id], `Done: ${r.item}`, r.reply || `${by} has sorted this.`, "requests");
     else if (r.status === "declined") await send([r.child_id], `Not this time: ${r.item}`, r.reply || `Talk to ${by} about it.`, "requests");
   } else if (r.reply && r.reply !== old.reply && r.status !== "cancelled") {
-    await send([r.child_id], `Note from ${by}`, `${r.item}: ${r.reply}`, "requests");
+    await send([r.child_id], r.kind === "talk" ? `${by} would love to talk` : `Note from ${by}`, r.kind === "talk" ? r.reply : `${r.item}: ${r.reply}`, "requests");
   }
+}
+
+// Finished requests and their photos are deleted after this many days.
+const REQUEST_KEEP_DAYS = 90;
+async function tidyRequests() {
+  const cutoff = new Date(Date.now() - REQUEST_KEEP_DAYS * 864e5).toISOString();
+  const { data, error } = await db.from("requests").select("id,photo_path")
+    .in("status", ["done", "declined", "cancelled"]).lt("updated_at", cutoff).limit(500);
+  if (error || !data?.length) return;
+  const photos = data.map((r) => r.photo_path).filter(Boolean);
+  if (photos.length) {
+    const { error: e } = await db.storage.from("request-photos").remove(photos);
+    if (e) { console.error("could not delete old request photos:", e.message); return; }
+  }
+  await db.from("requests").delete().in("id", data.map((r) => r.id));
+  console.log(`tidied ${data.length} old request(s), ${photos.length} photo(s)`);
 }
 
 // Runs every hour: Sunday 11am room reminder, and "lockdown over" reminders.
@@ -197,6 +214,8 @@ async function tick() {
   const people = await profiles();
   const parents = people.filter((x) => x.role === "parent").map((x) => x.id);
   const kids = people.filter((x) => x.role === "child");
+
+  if (p.h === 3) await tidyRequests();
 
   if (p.wd === 0 && p.h === 11) {
     await send(kids.map((k) => k.id), "Room check today 📷", "Send your room photo in the app by 3:30pm.");
