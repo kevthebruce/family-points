@@ -58,9 +58,10 @@ const money = (n: number) => (n < 0 ? "-£" : "£") + Math.abs(n).toFixed(2);
 
 /* ---------- people and sending ---------- */
 
-type Profile = { id: string; name: string; role: string };
+type Profile = { id: string; name: string; role: string; family_id?: string | null };
 async function profiles(): Promise<Profile[]> {
-  const { data } = await db.from("profiles").select("id,name,role");
+  // "*" so this keeps working whether or not update 4 (family_id) has been run.
+  const { data } = await db.from("profiles").select("*");
   return data ?? [];
 }
 
@@ -160,6 +161,31 @@ async function onChange(table: string, op: string, r: any, old: any) {
   }
 }
 
+const URGENCY: Record<string, string> = { today: "Needed today", soon: "This week", no_rush: "No rush" };
+
+// Requests from the girls. Only people in the same family hear about them.
+// deno-lint-ignore no-explicit-any
+async function onRequest(op: string, r: any, old: any) {
+  const people = (await profiles()).filter((p) => !r.family_id || !p.family_id || p.family_id === r.family_id);
+  const name = (id: string) => people.find((p) => p.id === id)?.name ?? "Mum or Dad";
+  const parents = people.filter((p) => p.role === "parent").map((p) => p.id);
+
+  if (op === "INSERT" && r.status === "open") {
+    const body = [URGENCY[r.urgency] ?? "", r.note ?? ""].filter(Boolean).join(". ");
+    await send(parents, `Request from ${name(r.child_id)}: ${r.item}`, body || "Tap to see it.", "requests");
+    return;
+  }
+  if (op !== "UPDATE" || !old) return;
+  const by = name(r.handled_by);
+  if (r.status !== old.status) {
+    if (r.status === "on_it") await send([r.child_id], `${by} is dealing with it`, r.item, "requests");
+    else if (r.status === "done") await send([r.child_id], `Done: ${r.item}`, r.reply || `${by} has sorted this.`, "requests");
+    else if (r.status === "declined") await send([r.child_id], `Not this time: ${r.item}`, r.reply || `Talk to ${by} about it.`, "requests");
+  } else if (r.reply && r.reply !== old.reply && r.status !== "cancelled") {
+    await send([r.child_id], `Note from ${by}`, `${r.item}: ${r.reply}`, "requests");
+  }
+}
+
 // Runs every hour: Sunday 11am room reminder, and "lockdown over" reminders.
 async function tick() {
   const now = new Date();
@@ -191,6 +217,7 @@ Deno.serve(async (req) => {
       const results = await send([body.user_id], "Test notification", "Notifications are working 🎉");
       return new Response(JSON.stringify({ adminKey: serviceKey() ? "found" : "missing", results }), { headers: { "Content-Type": "application/json" } });
     }
+    else if (body.table === "requests") await onRequest(body.op, body.record, body.old);
     else await onChange(body.table, body.op, body.record, body.old);
     return new Response("ok");
   } catch (err) {

@@ -5,9 +5,22 @@ const POINT_LIMIT = 5; // trial limit while everyone gets used to the app; plann
 const LOCKDOWN_DAYS = 5;
 const ROOM_DEADLINE = { day: 0, hour: 15, minute: 30 }; // Sunday 3:30pm
 const DAY = 24 * 60 * 60 * 1000;
+// Requests the girls can send to Mum and Dad. A family can override this list in families.settings.requestOptions.
+// "ask" shows a box for more detail; "required" means she has to fill it in.
+const DEFAULT_REQUEST_OPTIONS = [
+  { key: 'sheets', icon: '🛏️', label: 'Change my bed sheets' },
+  { key: 'washing', icon: '🧺', label: 'Do my washing' },
+  { key: 'buy', icon: '🛒', label: 'I need something bought', ask: 'What do you need?', required: true, placeholder: 'e.g. School socks, size 4' },
+  { key: 'school', icon: '📚', label: 'Something for school', ask: 'What is it, and when is it needed?', required: true, placeholder: 'e.g. Sign my trip form by Friday' },
+  { key: 'lift', icon: '🚗', label: 'A lift', ask: 'Where to, and when?', required: true, placeholder: 'e.g. To swimming, Saturday 9am' },
+  { key: 'talk', icon: '🗣️', label: 'Can we talk?', ask: 'What about? (optional)', placeholder: 'You can leave this blank' },
+  { key: 'other', icon: '✏️', label: 'Something else', ask: 'What do you need?', required: true },
+];
+const REQUEST_URGENCY = { today: 'Needed today', soon: 'This week', no_rush: 'No rush' };
+const REQUEST_NOTE_MAX = 200;
 const EMAIL_DOMAIN = (window.APP_CONFIG && window.APP_CONFIG.emailDomain) || '@example.com';
 
-const state = { me: null, profiles: [], events: [], cases: [], answers: [], view: 'home', childId: null, caseId: null, recordsChild: 'all' };
+const state = { me: null, family: null, profiles: [], events: [], cases: [], answers: [], requests: [], view: 'home', childId: null, caseId: null, recordsChild: 'all' };
 let sb = null;
 
 /* ---------- small helpers ---------- */
@@ -165,11 +178,19 @@ async function loadAll() {
   ]);
   state.cases = c.error ? [] : c.data;
   state.answers = a.error ? [] : a.data;
+  // Requests and families: tolerate them not existing yet (before update 4 is run).
+  const [r, f] = await Promise.all([
+    sb.from('requests').select('*').order('created_at', { ascending: false }).limit(300),
+    sb.from('families').select('*').limit(1),
+  ]);
+  state.requests = r.error ? [] : r.data;
+  state.family = f.error ? null : (f.data[0] || null);
   state.me = state.profiles.find((x) => x.id === user.id) || null;
   if (state.me && !loadAll.didInit) {
     loadAll.didInit = true;
     refreshSubscription();
     if (location.hash === '#review' && state.me.role === 'parent') state.view = 'review';
+    if (location.hash === '#requests') state.view = 'requests';
     if (location.hash) history.replaceState(null, '', location.pathname);
   }
   if (!state.me) {
@@ -346,6 +367,7 @@ function render() {
     if (state.me && !localStorage.getItem(introKey())) { localStorage.setItem(introKey(), '1'); state.view = 'about'; }
   } catch (e) { /* storage unavailable: skip first-run intro */ }
   if (state.view === 'about') return renderAbout();
+  if (state.view === 'requests') return renderRequests();
   if (state.view === 'child' && isParent()) return renderChild();
   if (state.view === 'review' && isParent()) return renderReview();
   if (state.view === 'records' && isParent()) return renderRecords();
@@ -369,6 +391,7 @@ function renderParentHome() {
       <button class="secondary" id="go-records">📊 Records</button>
     </div>
     ${open.length ? `<h2>Who did this? (open)</h2>${open.map(caseCard).join('')}` : ''}
+    ${parentRequestsSection()}
     <h2>This week</h2>
     ${children().map((c) => childCard(c, { tappable: true })).join('') || '<div class="card muted">No girls set up yet.</div>'}
     ${leaderboard()}
@@ -383,6 +406,7 @@ function renderParentHome() {
   wireNotifyCard();
   $('#go-who').onclick = () => caseForm();
   $('#go-records').onclick = () => go('records');
+  wireRequests();
   document.querySelectorAll('[data-case]').forEach((el) => { el.onclick = () => go('case', { caseId: el.dataset.case }); });
   $('#out').onclick = signOut;
 }
@@ -453,6 +477,7 @@ function renderChildHome() {
       </div>`;
     }).join('')}
     ${childCard(me, { tappable: false })}
+    ${childRequestsSection()}
     <div class="actions">
       <button class="good" id="c-chore">📷 Chore done</button>
       <button id="c-room">📷 Room photo</button>
@@ -473,6 +498,7 @@ function renderChildHome() {
       toast('Answer sent');
     });
   });
+  wireRequests();
   $('#c-chore').onclick = () => submitPhotoForm('chore');
   $('#c-room').onclick = () => submitPhotoForm('room');
   $('#out').onclick = signOut;
@@ -725,6 +751,189 @@ function renderCase() {
     toast('All three got a point');
   });
   $('#close-no').onclick = () => guard($('#close-no'), async () => { await resolve('Closed with no points'); toast('Closed'); });
+}
+
+/* ---------- Requests (girls ask Mum and Dad for things) ---------- */
+
+const requestOptions = () => {
+  const custom = state.family?.settings?.requestOptions;
+  return Array.isArray(custom) && custom.length ? custom : DEFAULT_REQUEST_OPTIONS;
+};
+const activeRequests = () => state.requests.filter((r) => r.status === 'open' || r.status === 'on_it');
+const RECENT_DAYS = 7;
+const isRecent = (r) => new Date(r.updated_at || r.created_at) > new Date(Date.now() - RECENT_DAYS * DAY);
+
+function requestStatus(r) {
+  const who = r.handled_by ? nameOf(r.handled_by) : 'Mum or Dad';
+  switch (r.status) {
+    case 'open': return '<span class="tag pending">Sent</span>';
+    case 'on_it': return `<span class="tag neutral">${esc(who)} is dealing with it</span>`;
+    case 'done': return '<span class="tag good">Done</span>';
+    case 'declined': return '<span class="tag neutral">Not this time</span>';
+    case 'cancelled': return '<span class="tag neutral">Cancelled</span>';
+  }
+  return '';
+}
+
+function requestLine(r, { forParent }) {
+  const who = forParent ? `<strong>${esc(nameOf(r.child_id))}</strong> · ` : '';
+  const urgent = r.urgency === 'today' && (r.status === 'open' || r.status === 'on_it');
+  const reply = r.reply ? `<div class="reply">${esc(r.handled_by ? nameOf(r.handled_by) : 'Mum or Dad')}: ${esc(r.reply)}</div>` : '';
+  let buttons = '';
+  if (forParent && r.status === 'open') {
+    buttons = `<div class="req-actions"><button class="secondary" data-req="${r.id}" data-to="on_it">I'll do it</button>
+      <button class="good" data-req="${r.id}" data-to="done">Done</button>
+      <button class="secondary" data-req="${r.id}" data-to="declined">Not now</button></div>`;
+  } else if (forParent && r.status === 'on_it') {
+    buttons = `<div class="req-actions"><button class="good" data-req="${r.id}" data-to="done">Done</button>
+      <button class="secondary" data-req="${r.id}" data-to="note">Add a note</button></div>`;
+  } else if (!forParent && r.status === 'open') {
+    buttons = `<div class="when"><button class="link" data-cancel-req="${r.id}">Cancel this request</button></div>`;
+  }
+  return `<div class="item req ${urgent ? 'urgent' : ''}">
+    ${who}<span class="req-item">${esc(r.emoji || '')} ${esc(r.item)}</span>
+    ${r.note ? `<div>${esc(r.note)}</div>` : ''}
+    <div class="when">${requestStatus(r)}${esc(REQUEST_URGENCY[r.urgency] || '')} · ${esc(fmtWhen(r.created_at))}</div>
+    ${reply}${buttons}
+  </div>`;
+}
+
+function childRequestsSection() {
+  const mine = state.requests.filter((r) => r.child_id === state.me.id && r.status !== 'cancelled'
+    && (r.status === 'open' || r.status === 'on_it' || isRecent(r)));
+  return `<div class="card ask">
+      <div class="row"><span><strong>Need something from Mum or Dad?</strong><br>
+        <span class="muted">Clean sheets, washing, something you've run out of. Ask here and they'll get a notification.</span></span></div>
+      <div class="actions" style="grid-template-columns:1fr"><button id="ask">Make a request</button></div>
+      ${mine.length ? `<div class="feed">${mine.map((r) => requestLine(r, { forParent: false })).join('')}</div>` : ''}
+      ${state.requests.some((r) => r.child_id === state.me.id) ? '<div class="center"><button class="link" id="all-req">All my requests</button></div>' : ''}
+    </div>`;
+}
+
+function parentRequestsSection() {
+  const list = activeRequests().slice().sort((a, b) =>
+    (a.urgency === 'today' ? 0 : 1) - (b.urgency === 'today' ? 0 : 1) || new Date(a.created_at) - new Date(b.created_at));
+  if (!list.length && !state.requests.length) return '';
+  return `<h2>Requests${list.length ? ` (${list.length})` : ''}</h2>
+    <div class="card feed">${list.map((r) => requestLine(r, { forParent: true })).join('') || '<p class="muted">Nothing waiting.</p>'}
+      <div class="center"><button class="link" id="all-req">All requests</button></div></div>`;
+}
+
+function renderRequests() {
+  const parent = isParent();
+  const list = state.requests.filter((r) => parent || r.child_id === state.me.id);
+  const active = list.filter((r) => r.status === 'open' || r.status === 'on_it');
+  const past = list.filter((r) => !(r.status === 'open' || r.status === 'on_it'));
+  $('#app').innerHTML = `${header(parent ? 'Requests' : 'My requests')}
+    ${parent ? '' : '<div class="actions" style="grid-template-columns:1fr"><button id="ask">Make a request</button></div>'}
+    <h2>Waiting</h2>
+    <div class="card feed">${active.map((r) => requestLine(r, { forParent: parent })).join('') || '<p class="muted">Nothing waiting.</p>'}</div>
+    <h2>Finished</h2>
+    <div class="card feed">${past.map((r) => requestLine(r, { forParent: parent })).join('') || '<p class="muted">Nothing yet.</p>'}</div>
+    <p class="muted center">Finished requests are cleared after 90 days.</p>`;
+  wireHeader();
+  wireRequests();
+}
+
+function wireRequests() {
+  const ask = $('#ask');
+  if (ask) ask.onclick = requestForm;
+  const all = $('#all-req');
+  if (all) all.onclick = () => go('requests');
+  document.querySelectorAll('[data-cancel-req]').forEach((b) => {
+    b.onclick = () => guard(b, async () => {
+      const { error } = await sb.rpc('cancel_my_request', { request_id: Number(b.dataset.cancelReq) });
+      if (error) throw error;
+      toast('Request cancelled');
+    });
+  });
+  document.querySelectorAll('[data-req]').forEach((b) => {
+    b.onclick = () => {
+      const r = state.requests.find((x) => String(x.id) === b.dataset.req);
+      const to = b.dataset.to;
+      if (to === 'declined' || to === 'note') return requestReplyForm(r, to);
+      guard(b, async () => {
+        const { error } = await sb.from('requests').update({ status: to, handled_by: state.me.id }).eq('id', r.id);
+        if (error) throw error;
+        toast(to === 'done' ? `Marked done. ${nameOf(r.child_id)} will be told.` : `${nameOf(r.child_id)} will see you're dealing with it`);
+      });
+    };
+  });
+}
+
+function requestForm() {
+  const opts = requestOptions();
+  openModal(`<h3>Make a request</h3>
+    <p class="muted">Mum and Dad will get a notification. Please only ask for things you really need.</p>
+    <form id="f">
+      <label>What do you need?</label>
+      <div class="req-grid">${opts.map((o, i) => `<button type="button" class="req-opt" data-opt="${i}"><span class="ic">${esc(o.icon || '')}</span>${esc(o.label)}</button>`).join('')}</div>
+      <div id="detail" class="hidden">
+        <label for="note" id="note-label">Anything to add? (optional)</label>
+        <textarea id="note" maxlength="${REQUEST_NOTE_MAX}"></textarea>
+      </div>
+      <label>When do you need it?</label>
+      <div class="chips">${Object.entries(REQUEST_URGENCY).map(([k, l]) => `<button type="button" class="chip ${k === 'soon' ? 'on' : ''}" data-urg="${k}">${esc(l)}</button>`).join('')}</div>
+      <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" id="save" disabled>Send request</button></div>
+    </form>`);
+  let chosen = null;
+  let urgency = 'soon';
+  document.querySelectorAll('[data-opt]').forEach((b) => {
+    b.onclick = () => {
+      document.querySelectorAll('[data-opt]').forEach((x) => x.classList.remove('on'));
+      b.classList.add('on');
+      chosen = opts[Number(b.dataset.opt)];
+      $('#detail').classList.remove('hidden');
+      $('#note-label').textContent = chosen.ask || 'Anything to add? (optional)';
+      $('#note').placeholder = chosen.placeholder || '';
+      $('#note').required = !!chosen.required;
+      $('#save').disabled = false;
+      if (chosen.ask) $('#note').focus();
+    };
+  });
+  document.querySelectorAll('[data-urg]').forEach((b) => {
+    b.onclick = () => { document.querySelectorAll('[data-urg]').forEach((x) => x.classList.remove('on')); b.classList.add('on'); urgency = b.dataset.urg; };
+  });
+  $('#cancel').onclick = closeModal;
+  $('#f').onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (!chosen) return toast('Choose what you need first');
+    const note = $('#note').value.trim();
+    if (chosen.required && !note) return toast('Please add a few words so Mum and Dad know what you need');
+    const btn = $('#save');
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    try {
+      const { error } = await sb.from('requests').insert({ item: chosen.label, emoji: chosen.icon || null, note: note || null, urgency });
+      if (error) throw error;
+      closeModal();
+      await loadAll();
+      toast('Sent to Mum and Dad');
+    } catch (err) { toast('Could not send: ' + err.message); btn.disabled = false; btn.textContent = 'Send request'; }
+  };
+}
+
+function requestReplyForm(r, mode) {
+  const decline = mode === 'declined';
+  openModal(`<h3>${decline ? 'Not now' : 'Add a note'}: ${esc(r.item)}</h3>
+    <p class="muted">${esc(nameOf(r.child_id))} will get a notification with your note.</p>
+    <form id="f">
+      <label for="note">${decline ? 'Why not, or when instead? (optional)' : 'Note'}</label>
+      <textarea id="note" maxlength="${REQUEST_NOTE_MAX}" ${decline ? '' : 'required'} placeholder="${decline ? 'e.g. We will go shopping on Saturday' : 'e.g. Will do it after dinner'}">${esc(r.reply || '')}</textarea>
+      <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" id="save">${decline ? 'Send' : 'Save note'}</button></div>
+    </form>`);
+  $('#cancel').onclick = closeModal;
+  $('#f').onsubmit = async (ev) => {
+    ev.preventDefault();
+    $('#save').disabled = true;
+    const patch = { reply: $('#note').value.trim() || null, handled_by: state.me.id };
+    if (decline) patch.status = 'declined';
+    const { error } = await sb.from('requests').update(patch).eq('id', r.id);
+    closeModal();
+    if (error) return toast('Could not save: ' + error.message);
+    await loadAll();
+    toast('Sent');
+  };
 }
 
 /* ---------- Records ---------- */

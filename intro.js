@@ -62,6 +62,15 @@ Answer <strong>It was me</strong> or <strong>Not me</strong> in the app before t
   <li>Mum and Dad can also take money off.</li>
 </ul>
 
+<h2>Asking Mum and Dad for things</h2>
+<p>If you need something from us, use <strong>Make a request</strong> on your home screen. For example: clean bed sheets, your washing done, something you've run out of like socks, help with something for school, a lift, or time to talk.</p>
+<ul>
+  <li>Pick what you need, add a few words if it asks, and say when you need it. Mum and Dad get a notification.</li>
+  <li>You'll see when one of us is dealing with it and when it's done. If it can't happen right now, we'll say why or when instead.</li>
+  <li>This isn't a chat. Use it for things you genuinely need, so we can keep on top of them and nothing gets forgotten.</li>
+  <li>Only you and Mum and Dad can see your requests.</li>
+</ul>
+
 <h2>Shout-outs</h2>
 <p>When Mum or Dad spot you doing something well, they can send you a shout-out. Shout-outs don't cancel points, but we do notice.</p>
 
