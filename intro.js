@@ -74,7 +74,7 @@ Answer <strong>It was me</strong> or <strong>Not me</strong> in the app before t
 </ul>
 
 <h2>Shout-outs</h2>
-<p>When Mum or Dad spot you doing something well, they can send you a shout-out. Shout-outs don't cancel points, but we do notice.</p>
+<p>When Mum or Dad spot you doing something well, they can send you a shout-out. Shout-outs don't cancel points, but we do notice. The shout-outs board shows everyone's count for this week and all time.</p>
 
 <h2>Choices</h2>
 <ul>
