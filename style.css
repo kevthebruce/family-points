@@ -187,3 +187,9 @@ header.top .who { display: flex; align-items: center; justify-content: center; g
 .feed details.earlier { border-top: 1px solid var(--line); padding-top: 10px; }
 .feed details.earlier summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 .feed details.earlier .item:first-of-type { border-top: 0; }
+
+/* "What's new" note from Mum or Dad */
+.card.news { border-left: 4px solid var(--accent, var(--brand)); }
+.card.news p { margin: 8px 0 0; }
+.news-line + .news-line { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(0,0,0,.06); }
+.news-line p { margin: 4px 0 0; }
