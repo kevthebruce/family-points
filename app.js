@@ -374,6 +374,26 @@ function leaderboard() {
     <p class="muted">A clean week (Sunday to Sunday, no points) earns one choice: takeaway, Sunday dinner, pudding or film.</p></div>`;
 }
 
+function shoutoutBoard() {
+  const kids = children();
+  if (!kids.length) return '';
+  const start = weekStart();
+  const shouts = state.events.filter((e) => e.kind === 'shoutout' && live(e));
+  const rows = kids
+    .map((c, i) => {
+      const mine = shouts.filter((e) => e.child_id === c.id);
+      return { c, i, week: mine.filter((e) => new Date(e.created_at) >= start).length, all: mine.length };
+    })
+    .sort((a, b) => b.week - a.week || b.all - a.all || a.i - b.i);
+  const top = rows[0].week;
+  const body = rows
+    .map(({ c, week, all }) => `<tr><td>${avatarHtml(c, 'sm')} ${esc(c.name)}${top && week === top ? ' ⭐' : ''}</td><td class="num">${week}</td><td class="num">${all}</td></tr>`)
+    .join('');
+  return `<h2>Shout-outs</h2><div class="card"><table class="board">
+    <tr><td></td><td class="num muted">This week</td><td class="num muted">All time</td></tr>${body}</table>
+    <p class="muted">Shout-outs are for doing something well. The week starts again every Sunday.</p></div>`;
+}
+
 function render() {
   try {
     if (state.me && !localStorage.getItem(introKey())) { localStorage.setItem(introKey(), '1'); state.view = 'about'; }
@@ -409,6 +429,7 @@ function renderParentHome() {
     <h2>This week</h2>
     ${children().map((c) => childCard(c, { tappable: true })).join('') || '<div class="card muted">No girls set up yet.</div>'}
     ${leaderboard()}
+    ${shoutoutBoard()}
     <h2>Recent</h2>
     <div class="card feed">${state.events.slice(0, 25).map((e) => eventLine(e, { showChild: true })).join('') || '<p class="muted">Nothing yet.</p>'}</div>
     <div class="center"><button class="link" id="theme">🎨 Make it yours</button> · <button class="link" id="out">Sign out</button></div>`;
@@ -512,6 +533,7 @@ function renderChildHome() {
     ${myRoomSection()}
     ${sisters.length ? `<h2>Sisters this week</h2>${sisters.map((c) => childCard(c, { tappable: false, hideMoney: true })).join('')}` : ''}
     ${leaderboard()}
+    ${shoutoutBoard()}
     <h2>Your history</h2>
     <div class="card feed">${mine.map((e) => eventLine(e, { showChild: false })).join('') || '<p class="muted">Nothing yet.</p>'}</div>
     <div class="center"><button class="link" id="theme">🎨 Make it yours</button> · <button class="link" id="out">Sign out</button></div>`;
