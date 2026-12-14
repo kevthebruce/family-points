@@ -21,7 +21,7 @@ const REQUEST_URGENCY = { today: 'Needed today', soon: 'This week', no_rush: 'No
 const REQUEST_NOTE_MAX = 200;
 const EMAIL_DOMAIN = (window.APP_CONFIG && window.APP_CONFIG.emailDomain) || '@example.com';
 
-const state = { me: null, family: null, profiles: [], events: [], cases: [], answers: [], requests: [], themes: [], avatarUrls: {}, view: 'home', childId: null, caseId: null, recordsChild: 'all' };
+const state = { me: null, family: null, profiles: [], events: [], cases: [], answers: [], requests: [], announcements: [], themes: [], avatarUrls: {}, view: 'home', childId: null, caseId: null, recordsChild: 'all' };
 let sb = null;
 
 /* ---------- small helpers ---------- */
@@ -186,6 +186,9 @@ async function loadAll() {
   ]);
   state.requests = r.error ? [] : r.data;
   state.family = f.error ? null : (f.data[0] || null);
+  // "What's new" notes: tolerate the table not existing yet (before update 5 is run).
+  const n = await sb.from('announcements').select('*').order('created_at', { ascending: false }).limit(30);
+  state.announcements = n.error ? [] : n.data;
   state.me = state.profiles.find((x) => x.id === user.id) || null;
   await loadThemes(); // personal.js: colours, pictures, stamp style
   applyMyTheme();
@@ -304,7 +307,11 @@ function wireHeader() {
 }
 
 function renderAbout() {
+  const news = state.announcements.slice(0, 10);
   $('#app').innerHTML = `${header('How it works')}<div class="card intro">${window.INTRO_HTML || ''}</div>
+    ${news.length ? `<h2>What's new</h2><div class="card feed">${news.map((a) => `<div class="news-line"><strong>${esc(a.title)}</strong>
+      <span class="muted">${esc(nameOf(a.created_by))} · ${esc(new Date(a.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }))}</span>
+      ${a.body ? `<p>${esc(a.body)}</p>` : ''}</div>`).join('')}</div>` : ''}
     <div class="actions" style="grid-template-columns:1fr"><button id="got-it">Got it</button></div>`;
   wireHeader();
   $('#got-it').onclick = () => go('home');
@@ -436,6 +443,8 @@ function renderParentHome() {
       <button class="secondary" id="go-who">❓ Who did this?</button>
       <button class="secondary" id="go-records">📊 Records</button>
     </div>
+    <div class="actions" style="grid-template-columns:1fr"><button class="secondary" id="go-news">📣 Tell everyone what's new</button></div>
+    ${whatsNewCard()}
     ${open.length ? `<h2>Who did this? (open)</h2>${open.map(caseCard).join('')}` : ''}
     ${parentRequestsSection()}
     <h2>This week</h2>
@@ -453,6 +462,8 @@ function renderParentHome() {
   wireNotifyCard();
   $('#go-who').onclick = () => caseForm();
   $('#go-records').onclick = () => go('records');
+  $('#go-news').onclick = () => whatsNewForm();
+  wireWhatsNew();
   wireRequests();
   document.querySelectorAll('[data-case]').forEach((el) => { el.onclick = () => go('case', { caseId: el.dataset.case }); });
   $('#theme').onclick = () => { state.themeDraft = null; go('theme'); };
@@ -522,6 +533,7 @@ function renderChildHome() {
   const toAnswer = state.cases.filter((c) => c.status === 'open' && (new Date(c.deadline) > now || myAnswer(c)));
   $('#app').innerHTML = `${header('Hi ' + me.name)}
     ${notifyCard()}
+    ${whatsNewCard()}
     ${toAnswer.map((c) => {
       const mine = myAnswer(c);
       return `<div class="card who">
@@ -552,6 +564,7 @@ function renderChildHome() {
   wireHeader();
   wirePhotos();
   wireNotifyCard();
+  wireWhatsNew();
   wireGallery(myRoomPhotos(me.id).slice(0, 6));
   const myRoom = $('#my-room');
   if (myRoom) myRoom.onclick = () => go('myroom');
@@ -702,6 +715,68 @@ function notifyCard() {
 function wireNotifyCard() {
   const b = $('#notify-on');
   if (b) b.onclick = () => enableNotifications(b);
+}
+
+/* ---------- What's new ---------- */
+
+// Mum or Dad write a short note about something new in the app. Everyone else gets a notification
+// and sees it at the top of their home screen until they tap "Got it". Old notes stay under "How it works".
+const NEWS_DAYS = 14;
+const newsSeenKey = (a) => 'fp_news_seen_' + (state.me ? state.me.id : '') + '_' + a.id;
+
+function latestNews() {
+  const cutoff = Date.now() - NEWS_DAYS * 864e5;
+  return state.announcements.find((a) => a.created_by !== state.me?.id && new Date(a.created_at).getTime() > cutoff
+    && !(() => { try { return localStorage.getItem(newsSeenKey(a)); } catch (e) { return false; } })());
+}
+
+function whatsNewCard() {
+  const a = latestNews();
+  if (!a) return '';
+  return `<div class="card news" data-news="${esc(String(a.id))}">
+    <div class="row"><span class="name">✨ New in Points</span><span class="muted">From ${esc(nameOf(a.created_by))}</span></div>
+    <p><strong>${esc(a.title)}</strong></p>
+    ${a.body ? `<p>${esc(a.body)}</p>` : ''}
+    <div class="actions" style="grid-template-columns:1fr"><button class="secondary" id="news-ok">Got it</button></div></div>`;
+}
+
+function wireWhatsNew() {
+  const b = $('#news-ok');
+  if (!b) return;
+  b.onclick = () => {
+    const a = latestNews();
+    try { if (a) localStorage.setItem(newsSeenKey(a), '1'); } catch (e) { /* storage unavailable */ }
+    render();
+  };
+}
+
+function whatsNewForm() {
+  openModal(`<h3>Tell everyone what's new</h3>
+    <p class="muted">Everyone else in the family gets a notification, and it shows at the top of their home screen until they tap Got it.</p>
+    <form id="f">
+      <label for="news-title">What's new? (short)</label>
+      <input id="news-title" maxlength="80" required placeholder="e.g. Shout-outs leaderboard">
+      <label for="news-body">What it does and where to find it</label>
+      <textarea id="news-body" maxlength="600" placeholder="e.g. Scroll down on your home screen to see who has had the most shout-outs this week and overall."></textarea>
+      <div class="foot"><button type="button" class="secondary" id="cancel">Cancel</button><button type="submit" class="good" id="save">Send to everyone</button></div>
+    </form>`);
+  $('#cancel').onclick = closeModal;
+  $('#f').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const btn = $('#save');
+    btn.disabled = true;
+    try {
+      const { error } = await sb.from('announcements').insert({ title: $('#news-title').value.trim(), body: $('#news-body').value.trim() });
+      if (error) throw error;
+      closeModal();
+      await loadAll();
+      toast('Sent to everyone');
+    } catch (err) {
+      const missing = /announcements/.test(err.message || '') && /(exist|schema cache)/.test(err.message || '');
+      toast(missing ? 'Run update 5 in Supabase first' : 'Could not send: ' + err.message);
+      btn.disabled = false;
+    }
+  };
 }
 
 /* ---------- Who did this? ---------- */

@@ -191,6 +191,13 @@ async function onRequest(op: string, r: any, old: any) {
   }
 }
 
+// "What's new" notes from Mum or Dad (update 5). Everyone else in the family hears about it.
+// deno-lint-ignore no-explicit-any
+async function onAnnouncement(r: any) {
+  const others = (await profiles()).filter((p) => p.id !== r.created_by && (!r.family_id || p.family_id === r.family_id));
+  await send(others.map((p) => p.id), `New in Points: ${r.title}`, r.body || "Open the app to see it.", "home");
+}
+
 // Finished requests and their photos are deleted after this many days.
 const REQUEST_KEEP_DAYS = 90;
 async function tidyRequests() {
@@ -240,6 +247,7 @@ Deno.serve(async (req) => {
       const results = await send([body.user_id], "Test notification", "Notifications are working 🎉");
       return new Response(JSON.stringify({ adminKey: serviceKey() ? "found" : "missing", results }), { headers: { "Content-Type": "application/json" } });
     }
+    else if (body.table === "announcements" && body.op === "INSERT") await onAnnouncement(body.record);
     else if (body.table === "requests") await onRequest(body.op, body.record, body.old);
     else await onChange(body.table, body.op, body.record, body.old);
     return new Response("ok");
