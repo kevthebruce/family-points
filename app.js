@@ -374,24 +374,36 @@ function leaderboard() {
     <p class="muted">A clean week (Sunday to Sunday, no points) earns one choice: takeaway, Sunday dinner, pudding or film.</p></div>`;
 }
 
+// "Owned up" shout-outs come from a Who did this? answer, which only Mum and Dad see.
+// So sisters never see each other's: not in the list, not in the counts.
+const OWNED_UP = 'Owned up honestly: ';
+const shoutoutVisible = (e) => isParent() || e.child_id === state.me?.id || !String(e.note || '').startsWith(OWNED_UP);
+
 function shoutoutBoard() {
   const kids = children();
   if (!kids.length) return '';
   const start = weekStart();
-  const shouts = state.events.filter((e) => e.kind === 'shoutout' && live(e));
+  const shouts = state.events.filter((e) => e.kind === 'shoutout' && live(e) && shoutoutVisible(e));
+  const isThisWeek = (e) => new Date(e.created_at) >= start;
   const rows = kids
     .map((c, i) => {
       const mine = shouts.filter((e) => e.child_id === c.id);
-      return { c, i, week: mine.filter((e) => new Date(e.created_at) >= start).length, all: mine.length };
+      return { c, i, week: mine.filter(isThisWeek).length, all: mine.length };
     })
     .sort((a, b) => b.week - a.week || b.all - a.all || a.i - b.i);
   const top = rows[0].week;
   const body = rows
     .map(({ c, week, all }) => `<tr><td>${avatarHtml(c, 'sm')} ${esc(c.name)}${top && week === top ? ' ⭐' : ''}</td><td class="num">${week}</td><td class="num">${all}</td></tr>`)
     .join('');
+  const line = (e) => eventLine(e, { showChild: true });
+  const thisWeek = shouts.filter(isThisWeek);
+  const earlier = shouts.filter((e) => !isThisWeek(e));
   return `<h2>Shout-outs</h2><div class="card"><table class="board">
     <tr><td></td><td class="num muted">This week</td><td class="num muted">All time</td></tr>${body}</table>
-    <p class="muted">Shout-outs are for doing something well. The week starts again every Sunday.</p></div>`;
+    <p class="muted">Shout-outs are for doing something well. The week starts again every Sunday.</p></div>
+    <h2>This week's shout-outs</h2>
+    <div class="card feed">${thisWeek.map(line).join('') || '<p class="muted">None yet this week.</p>'}
+    ${earlier.length ? `<details class="earlier"><summary>Earlier shout-outs (${earlier.length})</summary>${earlier.map(line).join('')}</details>` : ''}</div>`;
 }
 
 function render() {
@@ -801,7 +813,7 @@ function renderCase() {
   });
   document.querySelectorAll('[data-letoff]').forEach((b) => {
     b.onclick = () => guard(b, async () => {
-      await addEvent({ kind: 'shoutout', child_id: b.dataset.letoff, note: 'Owned up honestly: ' + (c.note || 'mess') });
+      await addEvent({ kind: 'shoutout', child_id: b.dataset.letoff, note: OWNED_UP + (c.note || 'mess') });
       await resolve(`${nameOf(b.dataset.letoff)} let off for owning up`);
       toast('Let off, honesty noted');
     });
